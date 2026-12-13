@@ -173,8 +173,28 @@ def _clip(s, n):
     return s if len(s) <= n else s[: n - 1] + "…"
 
 
+# -- bottom chrome binding -------------------------------------------------
+_screen = None
+
+
+def bind_screen(screen):
+    """REPL 启动底部界面后注册 Screen，让状态行/转轮共享同一份界面。"""
+    global _screen
+    _screen = screen
+    return screen
+
+
+def set_status(text):
+    """更新常驻状态行（模型 · effort · 工具 · 工作区）。"""
+    if _screen is not None and _screen.active:
+        _screen.set_status(text)
+
+
 class Spinner:
-    """Waiting indicator on a TTY; silent otherwise, so pipes stay clean."""
+    """Waiting indicator on a TTY; silent otherwise, so pipes stay clean.
+
+    绑定了底部界面时，转轮直接画在常驻状态条里，不再往 stdout 刷 \\r 帧。
+    """
 
     FRAMES = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 
@@ -182,8 +202,13 @@ class Spinner:
         self.label = label
         self._stop = threading.Event()
         self._t = None
+        self._bar = False
 
     def __enter__(self):
+        if _screen is not None and _screen.active:
+            self._bar = True
+            _screen.busy(self.label)
+            return self
         if not _tty:
             return self
         self._t = threading.Thread(target=self._spin, daemon=True)
@@ -200,6 +225,10 @@ class Spinner:
             time.sleep(0.08)
 
     def __exit__(self, *a):
+        if self._bar:
+            if _screen is not None and _screen.active:
+                _screen.clear_busy()
+            return False
         self._stop.set()
         if self._t:
             self._t.join(timeout=0.3)

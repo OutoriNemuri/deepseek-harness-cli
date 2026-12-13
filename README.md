@@ -35,6 +35,26 @@ dsh doctor                   # 自检
 
 依赖：Python 3.8+，没有任何 pip 包。可选：`ffmpeg`（`dsh asr --fix` 转码用）。
 
+## 界面（1.3）
+
+REPL 现在是一块常驻底部的终端界面：
+
+```
+│ 滚动区：对话、工具调用、思维链，只往底部追加
+│ …
+├─ deepseek-flash · effort=high · dsh        ⏎ 发送 · ⇧⏎ 换行 · ^C 中断 …
+└─ › 光标始终在这里
+```
+
+- 状态行固定在输入框上方，显示模型 / 思考强度 / 工具开关 / 工作区，`/model`、`/effort`、`/yolo` 等改了会立刻反映。
+- 输入框支持软换行、↑↓ 历史、Ctrl-U/Ctrl-K/Ctrl-W/Ctrl-A/E、括号粘贴；整段粘贴里的换行不会误提交。
+- 生成期间底部变成一行状态条：`⠸ 输出中…  12s  ↑1.2k ↓340`，Ctrl-C 只打断当前生成。
+- 审批（`run_shell` / `write_file`）也复用同一行输入框，不再另起一行 `input()`。
+- 只在 stdout/stdin 都是 TTY 时启用；管道、重定向、`--json` 自动退化为原来的纯文本输出。
+- 环境变量 `NO_COLOR=1` 关闭配色；`DSH_TUI=0` 强制关掉底部界面（适合在 IDE 终端里嫌花）。
+
+跑测试：`python3 tests/tui_test.py`（界面合成）与 `python3 tests/repl_test.py`（真 REPL + mock 服务）。
+
 ## 文档能力对齐表
 
 | 文档条目 | 实现位置 | 说明 |

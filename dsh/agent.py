@@ -34,7 +34,7 @@ class Agent:
     def __init__(self, client: Client, builder: P.RequestBuilder, registry: ToolRegistry,
                  messages=None, stream=True, max_rounds=25, verbose=False,
                  approve=None, system=None, auto_approve=False,
-                 speech=None, reminder=None):
+                 speech=None, reminder=None, display=None):
         self.client = client
         self.b = builder
         self.registry = registry
@@ -47,8 +47,29 @@ class Agent:
         self.system = system
         self.speech = speech          # REPL 的朗读回调（说出一句就立刻合成）
         self.reminder = reminder      # {"location","platform","language"} 或 None
+        # REPL 的底部界面：{"write": fn, "phase": fn, "tokens": fn}；缺省直写 stdout
+        self.display = display or {}
         if system and not any(m.get("role") == "system" for m in self.messages):
             self.messages.insert(0, {"role": "system", "content": system})
+
+    # -- display hooks -----------------------------------------------------
+    def _emit(self, text):
+        fn = self.display.get("write")
+        if fn is not None:
+            fn(text)
+        else:
+            sys.stdout.write(text)
+            sys.stdout.flush()
+
+    def _phase(self, label):
+        fn = self.display.get("phase")
+        if fn is not None:
+            fn(label)
+
+    def _tokens(self, **kw):
+        fn = self.display.get("tokens")
+        if fn is not None:
+            fn(**kw)
 
     # -- one API round -----------------------------------------------------
     def _round(self):
@@ -77,22 +98,23 @@ class Agent:
                     rc = delta.get("reasoning_content")
                     if rc:
                         reason_parts.append(rc)
-                        if self.stream and sys.stdout.isatty():
+                        if self.stream and (sys.stdout.isatty() or self.display):
                             if not in_reasoning:
-                                sys.stdout.write("\033[2m")
+                                self._emit("\033[2m")
                                 in_reasoning = True
-                            sys.stdout.write(rc)
-                            sys.stdout.flush()
+                                self._phase("思考中…")
+                            self._emit(rc)
                     c = delta.get("content")
                     if c:
                         if first and not content_parts:
                             first = False
                             if self.stream:
-                                sys.stdout.write("\n\033[0m" if in_reasoning else "\n")
+                                self._emit("\n\033[0m" if in_reasoning else "\n")
+                                self._phase("输出中…")
                         content_parts.append(c)
                         if self.stream:
-                            sys.stdout.write(c)
-                            sys.stdout.flush()
+                            self._emit(c)
+                            self._tokens(down=len("".join(content_parts)))
                         if self.speech is not None:
                             self.speech(c)
                     for tc in delta.get("tool_calls") or []:
@@ -155,6 +177,7 @@ class Agent:
         try:
             while rounds < self.max_rounds:
                 rounds += 1
+                self._phase("请求模型中…" if rounds == 1 else f"第 {rounds} 轮…")
                 res = self._round()
                 if res.usage:
                     from .usage import normalize_usage
@@ -170,7 +193,7 @@ class Agent:
                 self.messages.append(self._assistant_msg(res))
                 if not res.tool_calls:
                     if res.content and not self.stream:
-                        print(res.content)
+                        self._emit(res.content)
                     if self.stream:
                         print()
                     if refusal:
@@ -201,7 +224,7 @@ class Agent:
             raw_args = (tc.get("function") or {}).get("arguments") or "{}"
             call_id = tc.get("id") or f"call_{int(time.time()*1000)}"
             if self.stream:
-                print(f"\033[36m⚙ {name}({clip(raw_args, 160)})\033[0m")
+                self._emit(f"\033[36m⚙ {name}({clip(raw_args, 160)})\033[0m\n")
             try:
                 args = json.loads(raw_args) if raw_args.strip() else {}
                 if not isinstance(args, dict):
@@ -210,10 +233,11 @@ class Agent:
                 out = f"ERROR: 模型给出的 arguments 不是合法 JSON ({e})。请重新生成，只输出 JSON。"
                 self.messages.append({"role": "tool", "tool_call_id": call_id, "content": out})
                 continue
+            self._phase(f"工具 {name}…")
             out = self.registry.invoke(name, args, approve=self.approve,
                                        auto_approve=self.auto_approve)
             if self.stream:
-                print(f"\033[2m   → {clip(out, 200)}\033[0m")
+                self._emit(f"\033[2m   → {clip(out, 200)}\033[0m\n")
             # Docs: tool message content may be str or content blocks (images allowed).
             self.messages.append({"role": "tool", "tool_call_id": call_id, "content": out})
 

@@ -22,8 +22,9 @@ from .agent import Agent, notice
 from .client import APIError, Client
 from .content import (build_user_content, check_request_limits, to_anthropic_content,
                       to_responses_input)
-from .render import (Spinner, banner, c, C, print_error, print_meta, print_ok,
-                     print_usage_line, render_md, table, rule)
+from .render import (Spinner, banner, bind_screen, c, C, print_error, print_meta,
+                     print_ok, print_usage_line, render_md, set_status, table, rule)
+from .screen import Screen, cell_width
 from .tools import ToolRegistry
 from .usage import UsageLedger, cost, fmt_usage, is_peak, period_name
 
@@ -1105,7 +1106,35 @@ class Repl:
         self.live_on = False        # /live on：边说边读
         self.last_answer = ""
         self.signals_ready = False
+        self.screen = Screen(status=self._status_text, composer=self._composer)
+        self.history = []
         self._readline_setup()
+        self.set_model_status()
+
+    # ------------------------------------------------------------ chrome
+    def _status_text(self):
+        bits = [self.model]
+        bits.append(f"effort={self.effort or 'high'}" if self.thinking else "非思考")
+        if not self.use_tools:
+            bits.append("tools=off")
+        if self.yolo:
+            bits.append("免审批")
+        bits.append(os.path.basename(self.registry.workspace) or "/")
+        return " · ".join(bits)
+
+    def _composer(self):
+        """输入框上方那行：有附件或状态提示时显示。"""
+        bits = []
+        if self.pending_images:
+            bits.append(f"📎 {len(self.pending_images)} 张图片待发送")
+        if self.pending_files:
+            bits.append(f"📄 {len(self.pending_files)} 个文件待发送")
+        if getattr(self.args, "no_stream", False):
+            bits.append("非流式")
+        return " · ".join(bits) or None
+
+    def set_model_status(self):
+        set_status(self._status_text())
 
     def _readline_setup(self):
         try:
@@ -1141,12 +1170,16 @@ class Repl:
 
     # ------------------------------------------------------------ run loop
     def run(self):
+        if self.screen.attach():
+            bind_screen(self.screen)
         banner(__version__, self.model,
                self.effort or "high", self.thinking,
                self.registry.workspace)
         while True:
             try:
-                line = input(c("› ", C.CYAN, C.BOLD) if sys.stdout.isatty() else "› ")
+                line = self.screen.input("› ", history=self.history)
+                sys.stdout.write("\n")
+                print(c("› ", C.CYAN, C.BOLD) + line)
             except KeyboardInterrupt:
                 print()
                 continue
@@ -1165,6 +1198,7 @@ class Repl:
                 continue
             self.turn(line)
         self._save_history()
+        self.screen.detach()
         print(c("再见。", C.GRAY))
 
     def _save_history(self):
@@ -1234,7 +1268,11 @@ class Repl:
                       stream=b.stream, max_rounds=getattr(self.args, "max_rounds", 25),
                       system=self.system, auto_approve=self.yolo,
                       approve=self._approve, speech=on_delta if self.live_on else None,
-                      reminder=_reminder_cfg(self.args))
+                      reminder=_reminder_cfg(self.args),
+                      display={"write": self.screen.write,
+                               "phase": self.screen.busy,
+                               "tokens": self.screen.tokens})
+        self.screen.begin_stream("思考中…")
         print()
         if self.signals_ready:
             import signal
@@ -1246,7 +1284,7 @@ class Repl:
                 live.stop_speaking()
             notice("已中断。")
             res = {"content": "", "rounds": 0}
-        print()
+        self.screen.end_stream()
         self.last_answer = (res or {}).get("content") or ""
         if live is not None:
             live.end_turn()
@@ -1275,10 +1313,24 @@ class Repl:
         return ""
 
     def _approve(self, name, args):
-        from .tools import approval_prompt
-        ok, always = approval_prompt(name, args)
+        if not self.screen.active:
+            from .tools import approval_prompt
+            ok, always = approval_prompt(name, args)
+            if always:
+                self.yolo = True
+            return ok, False
+        shown = json.dumps(args, ensure_ascii=False)
+        self.screen.write(f"\n\033[33m⚠ 需要审批：{name}\033[0m\n  {shown[:800]}\n")
+        try:
+            ans = self.screen.input("  执行? [y/N/a] ").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            return False, False
+        always = ans in ("a", "always")
         if always:
             self.yolo = True
+            self.set_model_status()
+        ok = always or ans in ("y", "yes")
+        self.screen.write(c(("✓ 允许" if ok else "✗ 已拒绝") + "\n", C.GREEN if ok else C.RED))
         return ok, False
 
     def shell(self, cmd):
