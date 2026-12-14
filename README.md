@@ -52,6 +52,9 @@ REPL 现在是一块常驻底部的终端界面：
 - 审批（`run_shell` / `write_file`）也复用同一行输入框，不再另起一行 `input()`。
 - 只在 stdout/stdin 都是 TTY 时启用；管道、重定向、`--json` 自动退化为原来的纯文本输出。
 - 环境变量 `DSH_TUI=0` 强制关掉底部界面（适合在 IDE 终端里嫌花）。
+- **历史回看（1.5）**：所有输出存在内存缓冲里（上限 4000 行），不再只有一屏：
+  `PgUp` / `PgDn`（或 `Shift+↑/↓`）翻页，状态行右侧显示 `↑ 回看 N 行`，翻到底自动跟随新输出；
+  退出时会把历史写回主屏，终端自己的 scrollback 也留一份。
 
 ### Markdown 渲染（1.4）
 
@@ -77,12 +80,28 @@ REPL 现在是一块常驻底部的终端界面：
 
 跑测试：`python3 tests/tui_test.py`（界面合成）与 `python3 tests/repl_test.py`（真 REPL + mock 服务）。
 
+## 思考强度（实测 2026-12）
+
+接口实际接受的取值（`reasoning_effort` 传非法值会 422 并列出枚举）：
+
+```
+none, minimal, low, medium, high, xhigh, ultra, max
+```
+
+- `none` = 关闭思考（等价于 `thinking.type = disabled`）。
+- 官方文档的映射表把 `minimal→low / medium,xhigh→high / ultra→max` 折叠成 3 档，
+  但三种协议（Chat / Anthropic / Responses）都原样接受上述 7 档，且实测同一道题
+  `reasoning_tokens` 随档位明显变化（minimal < low < medium ≈ high < xhigh < max ≈ ultra），
+  所以 dsh 直接透传，不再折叠。
+- `/models` 目前仍上报 `supported_levels: low/high/max`，属于服务端元数据滞后。
+- 默认 `high`；`max`/`ultra` 时默认 `max_tokens` 提到 128k（其余 64k）。
+
 ## 文档能力对齐表
 
 | 文档条目 | 实现位置 | 说明 |
 |---|---|---|
 | 首次调用 / 模型 & 价格 | `usage.py` | 内置价目表，按北京时间自动区分**高峰/空闲**，含缓存命中价 |
-| 思考模式 | `params.py` | `thinking.type` + `reasoning_effort`；effort 映射 minimal→low、medium/xhigh→high、ultra→max |
+| 思考模式 | `params.py` | `thinking.type` + `reasoning_effort` / `output_config.effort` / `reasoning.effort`，档位原样透传（见下） |
 | 多轮对话拼接 | `agent.py` | 带 tools 时**完整回传 reasoning_content**（文档硬性要求，否则 400） |
 | Tool Calls | `agent.py` / `tools.py` | 多轮循环、并行 tool_calls、参数 JSON 校验、工具消息支持内容块 |
 | strict 模式（Beta） | `params.py:to_strict_schema` | 自动补 `required` 与 `additionalProperties:false`，走 `/beta` |
@@ -164,7 +183,7 @@ dsh models
 | 命令 | 作用 |
 |---|---|
 | `/model [name]` | 切换模型（会写入配置） |
-| `/effort [low\|high\|max\|none]` | 思考强度，`none` 关闭思考模式 |
+| `/effort [none\|minimal\|low\|medium\|high\|xhigh\|max\|ultra]` | 思考强度（默认 `high`），`none` 关闭思考模式 |
 | `/think on\|off` | 思考模式开关 |
 | `/tools on\|off` | 内置工具开关 |
 | `/shell on\|off` | 是否允许 `run_shell` |

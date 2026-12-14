@@ -424,6 +424,12 @@ def cmd_models(args):
                      eff.get("default_level") or "-"])
     table(rows, ["model", "name", "context", "max_out", "in", "effort", "default"],
           right_align=(2, 3))
+    remot = sorted({lv for m in (data.get("data") or [])
+                    for lv in ((m.get("effort") or {}).get("supported_levels") or [])})
+    extra = [lv for lv in P.EFFORT_LEVELS if lv not in remot]
+    if extra:
+        print_meta("/models 仍上报 " + "/".join(remot) + "；接口实测还接受 "
+                   + "/".join(extra) + "（另 none 关闭思考）")
     print_meta(f"当前{'高峰' if is_peak() else '空闲'}时段（北京时间）")
 
 
@@ -1050,7 +1056,8 @@ HELP = """
   /help                 显示本帮助
   /exit, /quit          退出
   /model [name]         查看或切换模型（deepseek-flash / deepseek-v4-pro）
-  /effort [low|high|max|none]  思考强度；none 关闭思考模式
+  /effort [none|minimal|low|medium|high|xhigh|max|ultra]
+                        思考强度（默认 high）；none 关闭思考模式
   /think on|off         思考模式开关
   /tools on|off         内置工具开关
   /shell on|off         是否允许 run_shell
@@ -1260,7 +1267,9 @@ class Repl:
             if not line:
                 continue
             if line.startswith("/"):
-                if self.command(line):
+                done = self.command(line)
+                self.set_model_status()
+                if done:
                     break
                 continue
             if line.startswith("!"):
@@ -1449,16 +1458,23 @@ class Repl:
                      f"{'支持' if spec.get('vision') else '不支持'}")
         elif cmd == "effort":
             if rest:
-                if rest.lower() == "none":
+                try:
+                    val = P.map_effort(rest)
+                except ValueError as e:
+                    print_error(str(e))
+                    return False
+                if val == "none":
                     self.thinking = False
                 else:
                     self.thinking = True
-                    self.effort = P.map_effort(rest)
+                    self.effort = val
                     cfg = load_config()
                     cfg["effort"] = self.effort
                     save_config(cfg)
-            print_ok(f"思考={'开' if self.thinking else '关'} · effort={self.effort or 'high'} "
-                     f"（映射后 {P.map_effort(self.effort)}）")
+                self.set_model_status()
+            cur = self.effort or P.DEFAULT_EFFORT if self.thinking else "none"
+            print_ok(f"思考={'开' if self.thinking else '关'} · effort={cur}")
+            print_meta("可选：" + " / ".join(["none"] + P.EFFORT_LEVELS))
         elif cmd == "think":
             self.thinking = rest.lower() not in ("off", "0", "false")
             print_ok(f"思考模式 {'开' if self.thinking else '关'}")
@@ -1659,7 +1675,7 @@ def build_parser():
                "  dsh doctor                      自检\n")
     p.add_argument("--version", action="version", version=f"dsh {__version__}")
     p.add_argument("--model", help="deepseek-flash | deepseek-v4-pro")
-    p.add_argument("--effort", help="none|low|high|max (minimal→low, medium/xhigh→high, ultra→max)")
+    p.add_argument("--effort", help="思考强度: none|minimal|low|medium|high|xhigh|max|ultra（默认 high，none 关闭思考）")
     p.add_argument("--thinking", choices=["enabled", "disabled"])
     p.add_argument("--max-tokens", type=int)
     p.add_argument("--temperature", type=float)

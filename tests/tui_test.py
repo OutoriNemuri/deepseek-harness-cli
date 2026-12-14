@@ -129,6 +129,24 @@ def main():
     term = Term(rows, cols)
     out = b""
     phase = 0
+
+    def pump(dur):
+        """在等待期间继续读 pty，保持终端状态最新。"""
+        nonlocal out
+        end_t = time.time() + dur
+        while time.time() < end_t:
+            r2, _, _ = select.select([fd], [], [], 0.05)
+            if not r2:
+                continue
+            try:
+                ch2 = os.read(fd, 65536)
+            except OSError:
+                return
+            if not ch2:
+                return
+            out += ch2
+            term.feed(ch2.decode("utf-8", "replace"))
+
     snaps = {}
     deadline = time.time() + 25
     while time.time() < deadline:
@@ -145,18 +163,28 @@ def main():
         if phase == 0 and b"\xe2\x80\xba" in out:          # 提示符出现
             time.sleep(0.15)
             snaps["idle"] = term.text()
-            os.write(fd, "你好 dsh".encode())
+            os.write(fd, b"\x1b[5~")                        # PgUp 回看
             phase = 1
-        elif phase == 1 and b"\xe4\xbd\xa0\xe5\xa5\xbd dsh" in out:   # 回显已画全
+        elif phase == 1:
+            pump(1.0)
+            snaps["scrolled"] = term.text()
+            os.write(fd, b"\x1b[6~")                        # PgDn 回来
+            phase = 2
+        elif phase == 2:
+            pump(1.0)
+            snaps["back"] = term.text()
+            os.write(fd, "你好 dsh".encode())
+            phase = 3
+        elif phase == 3 and b"\xe4\xbd\xa0\xe5\xa5\xbd dsh" in out:   # 回显已画全
             time.sleep(0.25)
             snaps["typed"] = term.text()
             os.write(fd, b"\r")
-            phase = 2
-        elif phase == 2 and b"got:" in out:
+            phase = 4
+        elif phase == 4 and b"got:" in out:
             time.sleep(0.2)
             snaps["after"] = term.text()
-            phase = 3
-        elif phase == 3 and b"DONE:" in out:
+            phase = 5
+        elif phase == 5 and b"DONE:" in out:
             break
     try:
         os.close(fd)
@@ -192,6 +220,20 @@ def main():
         ok = False
     if "line 399" in joined:
         print("OK: scrollback 仍在末尾行附近（滚动正常）")
+    if "line 399" not in snaps.get("idle", ""):
+        print("FAIL: idle 时最后一行内容不是 399")
+        ok = False
+    sc = snaps.get("scrolled", "")
+    if "回看" not in sc or "line 399" in sc:
+        print("FAIL: PgUp 没把内容翻到更早的历史（可能仍然只保留一屏）")
+        ok = False
+    else:
+        earliest = [l for l in sc.splitlines() if l.strip().startswith("line ")]
+        print("OK: PgUp 后首行 =", earliest[0].strip() if earliest else "?")
+    back = snaps.get("back", "")
+    if "line 399" not in back:
+        print("FAIL: PgDn 没有回到最新内容")
+        ok = False
     print("RESULT:", "PASS" if ok else "FAIL")
     return 0 if ok else 1
 

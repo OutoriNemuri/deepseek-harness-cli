@@ -8,16 +8,17 @@ Sources (api-docs.deepseek.com/zh-cn):
   guides/conversation_title   title {"enabled": true}
   guides/latest_reminder      {"role": "latest_reminder", content: "<date>,<wd>,<loc>,<platform>,<lang>"}
 
-Effort mapping table (docs):
-  request minimal  -> low
-  request low      -> low
-  request medium   -> high
-  request high     -> high
-  request xhigh    -> high
-  request max      -> max
-  request ultra    -> max
+思考强度（2026-12 实测，OpenAI / Anthropic / Responses 三种格式都接受）:
+  reasoning_effort / output_config.effort / reasoning.effort 取值:
+    none, minimal, low, medium, high, xhigh, ultra, max
+  none 表示关闭思考模式；取其它非法值 API 返回 422 并列出这个枚举。
+  官方文档的「映射表」把 minimal→low、medium/xhigh→high、ultra→max 折叠成 3 档，
+  但接口本身按传入值区分（实测同一题的 reasoning_tokens 随档位变化），所以这里原样透传。
 """
 from __future__ import annotations
+
+EFFORT_LEVELS = ["minimal", "low", "medium", "high", "xhigh", "max", "ultra"]
+DEFAULT_EFFORT = "high"
 
 MODELS = {
     "deepseek-flash": {
@@ -25,16 +26,16 @@ MODELS = {
         "context_window": 1048576,
         "max_output_tokens": 393216,
         "vision": True,
-        "effort_levels": ["low", "high", "max"],
-        "default_effort": "high",
+        "effort_levels": EFFORT_LEVELS,
+        "default_effort": DEFAULT_EFFORT,
     },
     "deepseek-v4-pro": {
         "name": "DeepSeek-V4-Pro",
         "context_window": 1048576,
         "max_output_tokens": 393216,
         "vision": False,
-        "effort_levels": ["low", "high", "max"],
-        "default_effort": "high",
+        "effort_levels": EFFORT_LEVELS,
+        "default_effort": DEFAULT_EFFORT,
     },
 }
 
@@ -47,10 +48,9 @@ ALIASES = {
     "v4": "deepseek-v4-pro",
 }
 
-EFFORT_MAP = {
-    "minimal": "low", "low": "low", "medium": "high", "high": "high",
-    "xhigh": "high", "max": "max", "ultra": "max",
-}
+EFFORT_MAP = {lv: lv for lv in EFFORT_LEVELS}
+EFFORT_MAP.update({"none": "none", "off": "none", "disabled": "none",
+                   "min": "minimal", "xh": "xhigh"})
 
 DEFAULT_MAX_TOKENS_THINKING = 64 * 1024
 DEFAULT_MAX_TOKENS_NOTHINKING = 8 * 1024
@@ -64,9 +64,13 @@ def canonical_model(name: str) -> str:
 
 
 def map_effort(value) -> str:
+    """规范化思考强度；非法值抛 ValueError（比等 API 返回 422 更早、更清楚）。"""
     if value is None:
-        return "high"
-    return EFFORT_MAP.get(str(value).strip().lower(), "high")
+        return DEFAULT_EFFORT
+    raw = str(value).strip().lower()
+    if raw in EFFORT_MAP:
+        return EFFORT_MAP[raw]
+    raise ValueError("思考强度需为 " + "/".join(["none"] + EFFORT_LEVELS) + f"，收到 {value!r}")
 
 
 def resolve_thinking(effort=None, thinking=None):
@@ -91,7 +95,7 @@ def resolve_thinking(effort=None, thinking=None):
 def default_max_tokens(enabled: bool, effort: str | None) -> int:
     if not enabled:
         return DEFAULT_MAX_TOKENS_NOTHINKING
-    if effort == "max":
+    if effort in ("max", "ultra"):
         return DEFAULT_MAX_TOKENS_THINKING_MAX
     return DEFAULT_MAX_TOKENS_THINKING
 
