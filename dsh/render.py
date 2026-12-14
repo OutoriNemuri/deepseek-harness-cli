@@ -8,7 +8,15 @@ import threading
 import time
 
 _tty = sys.stdout.isatty()
-USE_COLOR = _tty and os.environ.get("NO_COLOR") is None
+# NO_COLOR 是通用约定，但 Minis 这类环境会默认注入 NO_COLOR=1。
+# DSH_COLOR 优先级更高：1/on 强制上色（盖过 NO_COLOR），0/off 彻底关闭，不设则看 NO_COLOR。
+_DSH_COLOR = (os.environ.get("DSH_COLOR") or "").strip().lower()
+if _DSH_COLOR in ("0", "off", "false", "no"):
+    USE_COLOR = False
+elif _DSH_COLOR in ("1", "on", "true", "yes", "force"):
+    USE_COLOR = _tty
+else:
+    USE_COLOR = _tty and os.environ.get("NO_COLOR") is None
 
 
 class C:
@@ -76,56 +84,19 @@ def print_meta(msg):
 
 # -- markdown-ish rendering ------------------------------------------------
 def md(text, indent=""):
-    """Minimal markdown -> terminal: headings, bold, code, lists, rules, tables."""
-    out = []
-    in_code = False
-    for raw in (text or "").splitlines():
-        line = raw
-        if line.strip().startswith("```"):
-            if in_code:
-                in_code = False
-                continue
-            in_code = True
-            lang = line.strip()[3:].strip()
-            if lang:
-                out.append(c(f"{indent}┌─ {lang}", C.GRAY))
-            continue
-        if in_code:
-            out.append(c(f"{indent}│ {line}", C.CYAN))
-            continue
-        stripped = line.lstrip()
-        if stripped.startswith("#"):
-            level = len(stripped) - len(stripped.lstrip("#"))
-            title = stripped[level:].strip()
-            out.append("")
-            out.append(c(indent + title, C.BOLD, C.CYAN if level <= 2 else C.BOLD))
-            continue
-        if stripped.strip() in ("---", "***", "___"):
-            out.append(c(indent + "─" * min(width() - 2, 48), C.GRAY))
-            continue
-        if stripped.startswith(("- ", "* ", "+ ")):
-            out.append(f"{indent}  • " + inline(stripped[2:]))
-            continue
-        if len(stripped) > 2 and stripped[0].isdigit() and stripped[1:3] in (". ", ") "):
-            out.append(f"{indent}  " + inline(stripped))
-            continue
-        if stripped.startswith(">"):
-            out.append(c(f"{indent}│ " + stripped[1:].strip(), C.GRAY, C.ITAL))
-            continue
-        out.append(indent + inline(line))
-    return "\n".join(out)
+    """Markdown → ANSI（标题 / 粗体 / 代码块 / 列表 / 表格 / 引用 …）。"""
+    from . import mdterm
+    mdterm.set_color(USE_COLOR)
+    body = mdterm.render(text or "", width=width())
+    if indent:
+        body = "\n".join(indent + line for line in body.splitlines())
+    return body
 
 
 def inline(s):
-    if not USE_COLOR:
-        return s
-    import re
-    s = re.sub(r"`([^`]+)`", lambda m: c(m.group(1), C.CYAN), s)
-    s = re.sub(r"\*\*([^*]+)\*\*", lambda m: c(m.group(1), C.BOLD), s)
-    s = re.sub(r"(?<!\w)\*([^*]+)\*(?!\w)", lambda m: c(m.group(1), C.ITAL), s)
-    s = re.sub(r"\[([^\]]+)\]\((https?://[^)]+)\)",
-               lambda m: c(m.group(1), C.UNDER, C.BLUE) + c(" <" + m.group(2) + ">", C.GRAY), s)
-    return s
+    from . import mdterm
+    mdterm.set_color(USE_COLOR)
+    return mdterm.inline(s)
 
 
 def render_md(text):

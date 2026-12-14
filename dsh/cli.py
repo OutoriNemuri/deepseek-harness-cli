@@ -1080,6 +1080,75 @@ HELP = """
 """
 
 
+class _StreamView:
+    """把 agent 的 reason/content 回调接到 Markdown 渲染 + 底部滚动区。"""
+
+    def __init__(self, screen):
+        from .mdterm import MdStream, set_color
+        from .render import USE_COLOR
+        set_color(USE_COLOR)
+        self.screen = screen
+        self.md = MdStream(self._on_line, self._on_partial,
+                           width=max(screen.cols - 2, 20))
+        self.in_reason = False
+        self._rline = ""
+        self._dirty = False      # 本轮是否写过内容
+
+    # -- md callbacks ------------------------------------------------------
+    def _on_line(self, text):
+        self.screen.reset_partial()
+        self.screen.write(text + "\n")
+
+    def _on_partial(self, text):
+        self.screen.set_partial(text)
+
+    # -- agent callbacks ---------------------------------------------------
+    def reason(self, chunk):
+        if not self.in_reason:
+            self.in_reason = True
+            self._rline = ""
+            self.screen.write("\n")
+        self._rline += chunk
+        while "\n" in self._rline:
+            line, self._rline = self._rline.split("\n", 1)
+            self._on_line("\033[2m" + line)
+        self.screen.set_partial("\033[2m" + self._rline)
+
+    def content_begin(self, had_reason=False):
+        if self.in_reason:
+            if self._rline:
+                self._on_line("\033[2m" + self._rline)
+                self._rline = ""
+            self.in_reason = False
+            self.screen.write("\n")
+        elif self._dirty:
+            self.screen.write("\n")
+        self._dirty = True
+
+    def content(self, chunk):
+        self.md.feed(chunk)
+
+    def block(self, text):
+        """非流式：整段渲染。"""
+        self.md.feed(text)
+        self.md.flush()
+
+    def finish(self):
+        if self.in_reason and self._rline:
+            self._on_line("\033[2m" + self._rline)
+            self._rline = ""
+        self.in_reason = False
+        self.md.flush()
+        self.screen.reset_partial()
+
+    def reset(self):
+        self.md = self.md.__class__(self._on_line, self._on_partial,
+                                    width=max(self.screen.cols - 2, 20))
+        self.in_reason = False
+        self._rline = ""
+        self._dirty = False
+
+
 class Repl:
     def __init__(self, args):
         self.args = args
@@ -1108,6 +1177,7 @@ class Repl:
         self.signals_ready = False
         self.screen = Screen(status=self._status_text, composer=self._composer)
         self.history = []
+        self._view = None
         self._readline_setup()
         self.set_model_status()
 
@@ -1269,9 +1339,7 @@ class Repl:
                       system=self.system, auto_approve=self.yolo,
                       approve=self._approve, speech=on_delta if self.live_on else None,
                       reminder=_reminder_cfg(self.args),
-                      display={"write": self.screen.write,
-                               "phase": self.screen.busy,
-                               "tokens": self.screen.tokens})
+                      display=self._display())
         self.screen.begin_stream("思考中…")
         print()
         if self.signals_ready:
@@ -1284,6 +1352,9 @@ class Repl:
                 live.stop_speaking()
             notice("已中断。")
             res = {"content": "", "rounds": 0}
+        if self._view is not None:
+            self._view.finish()
+            self._view.reset()
         self.screen.end_stream()
         self.last_answer = (res or {}).get("content") or ""
         if live is not None:
@@ -1302,6 +1373,21 @@ class Repl:
                 print_meta(f"其中安全审核 {st} 输出 Token（计入输出计费）")
         if res.get("rounds", 0) > 1:
             print_meta(f"{res['rounds']} 轮模型调用 · 上下文 {len(self.messages)} 条消息")
+
+    def _display(self):
+        if not self.screen.active:
+            self._view = None
+            return {"write": self.screen.write, "phase": self.screen.busy,
+                    "tokens": self.screen.tokens}
+        if getattr(self, "_view", None) is None:
+            self._view = _StreamView(self.screen)
+            self._view.screen = self.screen
+        self._view.screen = self.screen
+        self._view.reset()
+        return {"write": self.screen.write, "phase": self.screen.busy,
+                "tokens": self.screen.tokens,
+                "reason": self._view.reason, "content": self._view.content,
+                "content_begin": self._view.content_begin, "block": self._view.block}
 
     def _last_assistant(self):
         for m in reversed(self.messages):

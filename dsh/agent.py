@@ -98,7 +98,13 @@ class Agent:
                     rc = delta.get("reasoning_content")
                     if rc:
                         reason_parts.append(rc)
-                        if self.stream and (sys.stdout.isatty() or self.display):
+                        rfn = self.display.get("reason") if self.stream else None
+                        if rfn is not None:
+                            if not in_reasoning:
+                                in_reasoning = True
+                                self._phase("思考中…")
+                            rfn(rc)
+                        elif self.stream and (sys.stdout.isatty() or self.display):
                             if not in_reasoning:
                                 self._emit("\033[2m")
                                 in_reasoning = True
@@ -109,11 +115,19 @@ class Agent:
                         if first and not content_parts:
                             first = False
                             if self.stream:
-                                self._emit("\n\033[0m" if in_reasoning else "\n")
+                                bfn = self.display.get("content_begin")
+                                if bfn is not None:
+                                    bfn(in_reasoning)
+                                else:
+                                    self._emit("\n\033[0m" if in_reasoning else "\n")
                                 self._phase("输出中…")
                         content_parts.append(c)
                         if self.stream:
-                            self._emit(c)
+                            cfn = self.display.get("content")
+                            if cfn is not None:
+                                cfn(c)
+                            else:
+                                self._emit(c)
                             self._tokens(down=len("".join(content_parts)))
                         if self.speech is not None:
                             self.speech(c)
@@ -193,7 +207,11 @@ class Agent:
                 self.messages.append(self._assistant_msg(res))
                 if not res.tool_calls:
                     if res.content and not self.stream:
-                        self._emit(res.content)
+                        bfn = self.display.get("block")
+                        if bfn is not None:
+                            bfn(res.content)
+                        else:
+                            self._emit(res.content)
                     if self.stream:
                         print()
                     if refusal:

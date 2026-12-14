@@ -14,6 +14,7 @@ Working layout (``view == "stream"``)：底部两行变成实时状态条
 from __future__ import annotations
 
 import os
+import re
 import signal
 import shutil
 import sys
@@ -37,37 +38,55 @@ def cell_width(s):
     return n
 
 
+_ANSI = re.compile(r"\033\[[0-9;?]*[A-Za-z]")
+
+
 def _clip(s, width):
-    """按显示宽度截断，溢出时以 … 收尾。"""
+    """按显示宽度截断（ANSI 转义不占宽度、不会被切断），溢出不补 …。"""
     if width <= 0:
         return ""
-    out, acc = [], 0
-    for ch in s:
+    out, acc, i = [], 0, 0
+    while i < len(s):
+        m = _ANSI.match(s, i)
+        if m:
+            out.append(m.group(0))
+            i = m.end()
+            continue
+        ch = s[i]
         cw = cell_width(ch)
         if acc + cw > width:
-            return "".join(out[:-1]) + "…" if out else "…"
+            break
         out.append(ch)
         acc += cw
-    return "".join(out)
+        i += 1
+    return "".join(out) + "\033[0m"
 
 
 def _fit(s, width):
-    t = _clip(s, width)
+    # 状态行等纯文本用：先裁宽再补空格
+    t = _clip(_ANSI.sub("", s), width)
     return t + " " * max(width - cell_width(t), 0)
 
 
 def _wrap(line, limit):
-    """把一行按显示宽度软换行。"""
+    """把一行按显示宽度软换行（ANSI 序列整体带走）。"""
     if limit <= 0:
         return [line]
-    out, cur, w = [], [], 0
-    for ch in line:
+    out, cur, w, i = [], [], 0, 0
+    while i < len(line):
+        m = _ANSI.match(line, i)
+        if m:
+            cur.append(m.group(0))
+            i = m.end()
+            continue
+        ch = line[i]
         cw = cell_width(ch)
-        if w + cw > limit and cur:
+        if w + cw > limit and w:
             out.append("".join(cur))
             cur, w = [], 0
         cur.append(ch)
         w += cw
+        i += 1
     out.append("".join(cur))
     return out
 
@@ -209,7 +228,7 @@ class Screen:
         self._out.write("\033[0m")
         self._out.write(_clip(text, self.cols))
         if clear:
-            self._out.write("\033[K")
+            self._out.write("\033[0m\033[K")
 
     def _blank(self, row):
         self._move(row, 1)
@@ -302,6 +321,19 @@ class Screen:
             self._line(self._split, " " + seg)
         self._chrome()
         self._bottom()
+
+    def set_partial(self, text):
+        """替换当前未换行的半行（流式渲染用；text 可含 ANSI）。"""
+        if not self.active:
+            sys.stdout.write(text)
+            return
+        if self._view == "input":
+            self._enter_stream()
+        self._chunks = [str(text)]
+        self._paint_partial()
+
+    def reset_partial(self):
+        self._chunks = []
 
     def _paint_partial(self):
         """画出尚未换行的半行（流式 token）；滚过屏时重画底部。"""

@@ -29,7 +29,8 @@ def main():
     env["DEEPSEEK_API_KEY"] = "sk-dummy"
     env["DSH_CONFIG"] = "/tmp/dsh_e2e_config.json"
     env["TERM"] = "xterm-256color"
-    env.pop("NO_COLOR", None)
+    env.pop("NO_COLOR", None)   # 测试要看颜色
+    env["DSH_COLOR"] = "1"      # 环境可能重新注入 NO_COLOR，用 DSH_COLOR 强制上色
     pid, fd = pty.fork()
     if pid == 0:
         fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
@@ -110,6 +111,12 @@ def main():
         if need not in body:
             print("FAIL: 输出里缺少 %r" % need)
             ok = False
+    if b"\x1b[96m" not in out and b"\x1b[94m" not in out:
+        print("FAIL: 回答没有 ANSI 颜色（Markdown 未渲染）")
+        ok = False
+    if "• 第一行" not in body and "第一行" not in body:
+        print("FAIL: 列表未渲染")
+        ok = False
     if "deepseek-flash" not in body:
         print("FAIL: 状态行没显示模型信息")
         ok = False
