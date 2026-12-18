@@ -200,6 +200,9 @@ dsh models
 | `/title on\|off` | 会话标题 |
 | `/file <file-id>` | 附加 Files API 文件 |
 | `/usage` | 本会话 token 与费用 |
+| `/memory [on\|off\|show\|search <词>]` | 长期记忆目录状态 / 开关注入 / 查看 GLOBAL.md / 检索 |
+| `/remember <内容>` | 追加一条到今日记忆日志 |
+| `/skills [on\|off\|show <name>]` | 技能目录列表 / 开关注入 / 查看某个技能 |
 | `/cost` | **分模型费用明细表**（请求数 / tokens / 费用 + 输入命中明细） |
 | `/undo [n]` | **回滚到上一轮之前**（每轮发送前自动存检查点，可连续回滚，上限 50 步） |
 | `/compact [n]` | **压缩上下文**：把早期消息摘要成一段，只保留最近 n 条 user 消息（默认 2） |
@@ -210,8 +213,9 @@ dsh models
 ## 工具与审批
 
 Agent 可调用：`web_search`、`web_fetch`、`read_file`、`write_file`、`list_dir`、`run_shell`，
-以及 `read_image`（把工作区图片作为内容块交给视觉模型查看，deepseek-flash 支持）和
-`ask_user`（信息不足时向用户提问/给选项，终端里等一行回答，回答作为工具结果回给模型）。
+以及 `read_image`（把工作区图片作为内容块交给视觉模型查看，deepseek-flash 支持）、
+`ask_user`（信息不足时向用户提问/给选项，终端里等一行回答，回答作为工具结果回给模型）、
+`memory_write` / `memory_get`（长期记忆目录）和 `load_skill`（读取技能说明）。
 `run_shell` 与 `write_file` 默认**每次执行前询问**（`y` 允许、`a` 本次会话总是允许）。
 `--yes` / `/yolo on` 可关闭审批，仅建议在沙箱中使用。
 
@@ -243,6 +247,8 @@ dsh/
   screen.py   常驻底部 TUI（状态行 / 输入框 / 流式状态条 / 历史回看）
   mdterm.py   流式 Markdown → ANSI
   session.py  上下文压缩、/undo 检查点、分模型费用报告
+  memory.py   长期记忆目录（GLOBAL.md + YYYY-MM-DD.md）
+  skills.py   技能目录（SKILL.md frontmatter 解析 + 索引/加载）
   cli.py      子命令 + REPL
 ```
 
@@ -256,6 +262,24 @@ dsh/
 - **`/cost`**：按模型汇总本会话的请求数、token、费用（空闲/高峰按当前时段估算）。
   命令行等价物：`dsh cost <session.json>`，读 `/save`（或 `chat --save`）保存的会话及其同名
   `.usage.json` 侧车；`--json` 输出机读结果，`--model` 可覆盖模型。
+
+## 记忆与技能目录
+
+目录默认都在 `~/.config/dsh/` 下，也可以用环境变量或 `config.json` 覆盖：
+
+| 目录 | 默认路径 | 覆盖方式 | 布局 |
+|---|---|---|---|
+| 记忆 | `~/.config/dsh/memory/` | `DSH_MEMORY_DIR` / config `memory_dir` | `GLOBAL.md`（长期约定）+ `YYYY-MM-DD.md`（每日日志，北京时间） |
+| 技能 | `~/.config/dsh/skills/` | `DSH_SKILLS_DIR` / config `skills_dir` | `<name>/SKILL.md`（frontmatter `name`/`description` + 正文） |
+
+- 记忆：`GLOBAL.md` 与今日日志（各截断到 6k / 4k 字符）自动拼进 system；模型用
+  `memory_write` 追加今日日志、`memory_get` 关键词检索。`/remember` 手动记一条。
+- 技能：启动时只把「名称 + ≤140 字描述」的索引放进 system，模型需要时调 `load_skill(name)`
+  读全文再照做（与 Minis 技能目录同格式，可直接软链过来）。项目级 `<workspace>/.dsh/skills/` 也会扫描。
+- 开关：`--no-memory` / `--no-skills`、配置 `{"memory": false}` / `{"skills": false}`、
+  环境变量 `DSH_MEMORY=0` / `DSH_SKILLS=0`，REPL 内 `/memory on|off`、`/skills on|off`。
+- 状态行会显示上下文占用（如 `ctx 3%`，≥80% 时带 `!` 提示该 `/compact` 了）；
+  流式输出按 50ms 合并重绘，换行结果带缓存。
 
 ## 已知边界
 

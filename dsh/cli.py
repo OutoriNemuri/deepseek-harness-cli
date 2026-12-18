@@ -17,7 +17,7 @@ import sys
 import tempfile
 import time
 
-from . import __version__, chatbot as CB, params as P, speech as S
+from . import __version__, chatbot as CB, memory as MEM, params as P, skills as SKL, speech as S
 from .agent import Agent, notice
 from .client import APIError, Client
 from .content import (build_user_content, check_request_limits, to_anthropic_content,
@@ -228,10 +228,11 @@ def cmd_agent(args, prompt):
     registry = ToolRegistry(client, workspace=workspace,
                             allow_shell=not getattr(args, "no_shell", False),
                             search_state={})
+    registry.cfg = load_config()
     tools = registry.specs() if not getattr(args, "no_tools", False) else None
     b = make_builder(args, tools=tools)
     check_builder(b, args)
-    system = getattr(args, "system", None) or _default_system(workspace)
+    system = _compose_system(workspace, args)
     rem = _reminder_cfg(args)
     if rem is not None:
         system = CB.inject_into_system(system, location=rem["location"])
@@ -286,6 +287,26 @@ def _default_system(workspace):
         "工作原则：先确认事实再下结论；需要最新信息时主动搜索；引用网页时写成 [标题](url)；"
         "工具失败时说明原因并换一种方式，不要臆造结果。回答用简洁的 Markdown。"
     )
+
+
+def _compose_system(workspace, args, base=None, memory_on=None, skills_on=None):
+    """基础 system + 记忆段落 + 技能索引（按配置/--no-memory/--no-skills 开关）。"""
+    cfg = load_config()
+    text = (base if base is not None
+            else (getattr(args, "system", None) or _default_system(workspace)))
+    if memory_on is None:
+        memory_on = MEM.enabled(cfg, args)
+    if skills_on is None:
+        skills_on = SKL.enabled(cfg, args)
+    if memory_on:
+        blk = MEM.build_block(cfg)
+        if blk:
+            text = text.rstrip() + "\n\n" + blk
+    if skills_on:
+        idx = SKL.build_index(cfg, workspace)
+        if idx:
+            text = text.rstrip() + "\n\n" + idx
+    return text
 
 
 def _save_messages(messages, path, ledger=None):
@@ -1150,6 +1171,11 @@ HELP = """
   /models               列出远端模型
   /config               查看配置
   /system [text]        查看或设置 system 提示
+  /memory [on|off|show|search <词>]
+                        长期记忆目录（GLOBAL.md + 每日日志）
+  /remember <内容>      追加一条到今日记忆日志
+  /skills [on|off|show <name>]
+                        技能目录（SKILL.md）列表 / 查看 / 开关注入
   /!<command>           在工作区执行 shell 命令
 """
 
@@ -1239,11 +1265,12 @@ class Repl:
         ws = getattr(args, "workspace", None) or os.getcwd()
         self.registry = ToolRegistry(self.client, workspace=ws, allow_shell=True)
         self.registry.ask = self._ask_user
+        self.registry.cfg = load_config()
         self.ledger = UsageLedger()
-        self.system = getattr(args, "system", None) or _default_system(ws)
-        if _reminder_cfg(args) is not None:
-            self.system = CB.inject_into_system(self.system,
-                                                location=_reminder_cfg(args)["location"])
+        self._base_system = getattr(args, "system", None) or _default_system(ws)
+        self.memory_on = MEM.enabled(self.registry.cfg, args)
+        self.skills_on = SKL.enabled(self.registry.cfg, args)
+        self.system = self._build_system()
         self.messages = []
         self.pending_images = []
         self.pending_files = []
@@ -1266,8 +1293,25 @@ class Repl:
         self.set_model_status()
 
     # ------------------------------------------------------------ chrome
+    def _ctx_text(self):
+        """状态行的上下文占用：按 messages 粗估 token / 模型窗口。"""
+        from . import session as SS
+        spec = P.MODELS.get(self.model) or {}
+        win = spec.get("context_window") or 0
+        if not win or not self.messages:
+            return ""
+        toks = SS.estimate_tokens(self.messages)
+        pct = toks / win * 100
+        label = f"ctx {pct:.0f}%" if pct >= 0.5 else "ctx 0%"
+        if pct >= 80:
+            label += "!"          # 该 /compact 了
+        return label
+
     def _status_text(self):
         bits = [self.model]
+        ctx = self._ctx_text()
+        if ctx:
+            bits.append(ctx)
         bits.append(f"effort={self.effort or 'high'}" if self.thinking else "非思考")
         if not self.use_tools:
             bits.append("tools=off")
@@ -1286,6 +1330,20 @@ class Repl:
         if getattr(self.args, "no_stream", False):
             bits.append("非流式")
         return " · ".join(bits) or None
+
+    def _build_system(self):
+        text = _compose_system(self.registry.workspace, self.args, base=self._base_system,
+                               memory_on=self.memory_on, skills_on=self.skills_on)
+        rem = _reminder_cfg(self.args)
+        if rem is not None:
+            text = CB.inject_into_system(text, location=rem["location"])
+        return text
+
+    def _refresh_system(self):
+        """记忆/技能开关变了：重算 system，并同步 messages 里那条 system。"""
+        self.system = self._build_system()
+        if self.messages and self.messages[0].get("role") == "system":
+            self.messages[0]["content"] = self.system
 
     def set_model_status(self):
         set_status(self._status_text())
@@ -1628,6 +1686,72 @@ class Repl:
         print_meta("── 摘要 ──")
         render_md(summary)
 
+    # ------------------------------------------------------ memory / skills
+    def cmd_memory(self, rest):
+        val = rest.strip()
+        low = val.lower()
+        cfg = self.registry.cfg or load_config()
+        if low in ("on", "1", "true"):
+            self.memory_on = True
+            self._refresh_system()
+            print_ok("记忆注入已开启")
+        elif low in ("off", "0", "false"):
+            self.memory_on = False
+            self._refresh_system()
+            print_ok("记忆注入已关闭（工具 memory_write / memory_get 仍可用）")
+        elif low in ("show", "global"):
+            g = os.path.join(MEM.memory_dir(cfg), "GLOBAL.md")
+            try:
+                with open(g, encoding="utf-8") as f:
+                    print(f.read())
+            except OSError:
+                print_meta(f"还没有 GLOBAL.md（{g}）")
+        elif low.startswith("search "):
+            try:
+                hits = MEM.search(val[7:].strip(), cfg=cfg)
+                print(MEM.format_hits(hits))
+            except ValueError as e:
+                print_error(str(e))
+        else:
+            st = MEM.status(cfg)
+            print_ok(f"记忆注入：{'开' if self.memory_on else '关'} · 目录 {st['dir']}")
+            print_meta(f"GLOBAL.md {st['global_size']:,} 字节 · 今日 {st['today']} "
+                       f"{st['today_size']:,} 字节 · 共 {len(st['files'])} 个文件")
+            print_meta("用法：/memory on|off · /memory show · /memory search <词> · /remember <内容>")
+
+    def cmd_skills(self, cmd, rest):
+        val = rest.strip()
+        low = val.lower()
+        cfg = self.registry.cfg or load_config()
+        ws = self.registry.workspace
+        if low in ("on", "1", "true"):
+            self.skills_on = True
+            self._refresh_system()
+            print_ok("技能索引已开启")
+        elif low in ("off", "0", "false"):
+            self.skills_on = False
+            self._refresh_system()
+            print_ok("技能索引已关闭（load_skill 工具仍可用）")
+        elif cmd == "skill" and val or low.startswith("show "):
+            name = val[5:].strip() if low.startswith("show ") else val
+            try:
+                info = SKL.load_skill(name, cfg=cfg, workspace=ws)
+            except ValueError as e:
+                print_error(str(e))
+                return
+            print_meta(f"# {info['name']} · {info['path']}")
+            render_md(info["body"])
+        else:
+            skills = SKL.list_skills(cfg, workspace=ws)
+            print_ok(f"技能索引：{'开' if self.skills_on else '关'} · {len(skills)} 个技能")
+            if not skills:
+                print_meta("目录：" + ", ".join(SKL.skill_dirs(cfg, ws) or ["（无）"]))
+                print_meta("放一个 <name>/SKILL.md（带 name/description frontmatter）即可")
+            for sk in skills:
+                desc = sk["description"] or ""
+                print(f"  {c(sk['name'], C.CYAN)}  {desc[:100]}")
+            print_meta("用法：/skills on|off · /skills show <name>")
+
     # ------------------------------------------------------------ commands
     def command(self, line):
         parts = line[1:].split(None, 1)
@@ -1843,11 +1967,26 @@ class Repl:
                 print_meta(f"会话标题：{'开' if self.want_title else '关'}")
         elif cmd == "config":
             cmd_config(argparse.Namespace(action="list"))
+        elif cmd == "memory":
+            self.cmd_memory(rest)
+        elif cmd == "remember":
+            if not rest:
+                print_meta("用法: /remember <要记住的内容>")
+            else:
+                try:
+                    path, n = MEM.write(rest, cfg=self.registry.cfg)
+                    self._refresh_system()
+                    print_ok(f"已记住（{n} 字）→ {path}")
+                except (OSError, ValueError) as e:
+                    print_error(str(e))
+        elif cmd in ("skills", "skill"):
+            self.cmd_skills(cmd, rest)
         elif cmd == "system":
             if rest:
-                self.system = rest
-                self.messages = [m for m in self.messages if m.get("role") != "system"]
-                self.messages.insert(0, {"role": "system", "content": rest})
+                self._base_system = rest
+                self._refresh_system()
+                if self.messages and self.messages[0].get("role") == "system":
+                    self.messages[0]["content"] = self.system
                 print_ok("system 提示已更新")
             else:
                 print(self.system)
@@ -1889,6 +2028,10 @@ def build_parser():
     p.add_argument("--title", action="store_true", help="让服务端顺带生成会话标题")
     p.add_argument("--no-reminder", action="store_true", dest="no_reminder",
                    help="不注入 latest_reminder 用户元信息")
+    p.add_argument("--no-memory", action="store_true", dest="no_memory",
+                   help="不注入长期记忆目录（~/.config/dsh/memory）")
+    p.add_argument("--no-skills", action="store_true", dest="no_skills",
+                   help="不注入技能目录索引（~/.config/dsh/skills）")
 
     sub = p.add_subparsers(dest="cmd")
 
@@ -1906,6 +2049,8 @@ def build_parser():
         sp.add_argument("--no-safety", action="store_true", dest="no_safety")
         sp.add_argument("--title", action="store_true")
         sp.add_argument("--no-reminder", action="store_true", dest="no_reminder")
+        sp.add_argument("--no-memory", action="store_true", dest="no_memory")
+        sp.add_argument("--no-skills", action="store_true", dest="no_skills")
 
     s = sub.add_parser("chat", help="单次 Agent 调用（含工具）")
     s.add_argument("prompt")
@@ -2078,6 +2223,8 @@ def build_parser():
 
     s = sub.add_parser("repl", help="交互模式（默认）")
     s.add_argument("--system")
+    s.add_argument("--no-memory", action="store_true", dest="no_memory")
+    s.add_argument("--no-skills", action="store_true", dest="no_skills")
     s.add_argument("--workspace", "-C")
     s.add_argument("--max-rounds", type=int, default=25, dest="max_rounds")
     s.add_argument("--strict", action="store_true")

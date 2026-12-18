@@ -5,6 +5,8 @@
   read_file / write_file / list_dir
   read_image  -> 把工作区图片作为 image 内容块回给模型（需视觉模型，如 deepseek-flash）
   ask_user    -> 向用户提问并等待回答（澄清需求用）
+  memory_write / memory_get  -> 长期记忆目录（GLOBAL.md + 每日日志）
+  load_skill  -> 读取技能目录里 SKILL.md 的完整说明
   run_shell   -> requires approval unless auto-approved
 """
 from __future__ import annotations
@@ -87,6 +89,7 @@ class ToolRegistry:
         self.allow_shell = allow_shell
         self.search_state = search_state if search_state is not None else {}
         self.ask = stdin_ask           # ask_user 的实现：REPL 会换成带底部界面的版本
+        self.cfg = None                # 配置（cli 传入；memory/skills 用）
         self.handlers = {
             "web_search": self._web_search,
             "web_fetch": self._web_fetch,
@@ -95,6 +98,9 @@ class ToolRegistry:
             "list_dir": self._list_dir,
             "read_image": self._read_image,
             "ask_user": self._ask_user,
+            "memory_write": self._memory_write,
+            "memory_get": self._memory_get,
+            "load_skill": self._load_skill,
         }
         if allow_shell:
             self.handlers["run_shell"] = self._run_shell
@@ -162,6 +168,28 @@ class ToolRegistry:
                 "options": {"type": "array", "items": {"type": "string"},
                             "description": "可选：给用户的候选选项，用户也可以自由作答"},
             }, "required": ["question"]}}})
+        s.append({"type": "function", "function": {
+            "name": "memory_write",
+            "description": ("把一条信息追加到长期记忆的今日日志（YYYY-MM-DD.md）。适用于用户偏好、"
+                            "项目约定、重要事实等以后还会用到的内容，不要记录临时对话细节或密钥。"),
+            "parameters": {"type": "object", "properties": {
+                "content": {"type": "string", "description": "要记住的内容（Markdown）"},
+                "title": {"type": "string", "description": "可选：条目标题（缺省取第一行）"},
+            }, "required": ["content"]}}})
+        s.append({"type": "function", "function": {
+            "name": "memory_get",
+            "description": "在长期记忆（GLOBAL.md 与每日日志）里按关键词检索，返回命中的行。",
+            "parameters": {"type": "object", "properties": {
+                "query": {"type": "string", "description": "检索词，空格分隔多个词表示同时包含"},
+                "limit": {"type": "integer", "description": "最多返回条数，默认 20"},
+            }, "required": ["query"]}}})
+        s.append({"type": "function", "function": {
+            "name": "load_skill",
+            "description": ("读取某个技能的 SKILL.md 完整说明；system 里列出了可用技能名。"
+                            "先读技能再按里面的步骤执行，不要凭名字猜内容。"),
+            "parameters": {"type": "object", "properties": {
+                "name": {"type": "string", "description": "技能名（system 列表里的名字）"},
+            }, "required": ["name"]}}})
         if self.allow_shell:
             s.append({"type": "function", "function": {
                 "name": "run_shell",
@@ -281,6 +309,22 @@ class ToolRegistry:
             return "ERROR: 当前环境不支持向用户提问"
         answer = self.ask(str(question), options)
         return f"用户回答：{answer}"
+
+    def _memory_write(self, content, title=None):
+        from . import memory
+        path, n = memory.write(content, title, cfg=self.cfg)
+        return f"已记住（{n} 字）→ {path}"
+
+    def _memory_get(self, query, limit=20):
+        from . import memory
+        hits = memory.search(query, limit=max(1, min(int(limit or 20), 100)), cfg=self.cfg)
+        return memory.format_hits(hits)
+
+    def _load_skill(self, name):
+        from . import skills
+        info = skills.load_skill(name, cfg=self.cfg, workspace=self.workspace)
+        return (f"# 技能 {info['name']}（{info['path']}）\n\n{info['body']}\n\n"
+                f"— 配套文件在同目录 {info['dir']}，可用 read_file 以绝对路径读取。")
 
     def _run_shell(self, command, timeout=60):
         timeout = max(1, min(int(timeout or 60), 600))

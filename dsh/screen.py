@@ -25,6 +25,7 @@ import sys
 import threading
 import time
 import unicodedata
+from functools import lru_cache
 
 from .render import C, c
 
@@ -123,6 +124,12 @@ def _wrap(line, limit):
     return out
 
 
+@lru_cache(maxsize=12000)
+def _wrap_line(line, limit):
+    """带缓存版本的软换行：历史行+宽度不变时不必每帧重算（历史行带前导空格）。"""
+    return tuple(_wrap(" " + line, limit))
+
+
 def _size():
     cols, rows = shutil.get_terminal_size((80, 24))
     return rows, cols
@@ -186,6 +193,8 @@ class Screen:
         self._vis_n = 0              # 已计入缓存的逻辑行数
         self._vis_cw = 0
         self._esc_pending = False        # 收到单独的 Esc：下一步 k/j 翻页
+        self._dirty = False              # 有新行待画：由动画线程合并重绘
+        self._last_bar = 0.0
         self._lock = threading.RLock()   # 动画线程与主线程的绘制互斥
         self._anim = None                # 后台转轮线程
         self._anim_stop = threading.Event()
@@ -221,18 +230,28 @@ class Screen:
         return True
 
     def _animate(self):
-        """终端不会自己重绘：等待模型时由这个线程每 0.1s 重画底部状态条，
-        让转轮真的转起来、已用秒数按时跳（否则只在流式输出时才动）。"""
-        while not self._anim_stop.wait(0.1):
+        """终端不会自己重绘：后台线程每 50ms 干两件事——
+
+        1. 把 write() 攒下的新行合并成一次重绘（流式 Markdown 一行行来时不再整屏重绘 N 次）；
+        2. 等待模型时重画底部状态条（转轮 / 已用秒数），否则它只在有输出时才动。
+        """
+        while not self._anim_stop.wait(0.05):
             if not self.active:
                 break
-            if self._view != "stream" or not (self._busy or self._up or self._down):
+            stream_busy = (self._view == "stream" and (self._busy or self._up or self._down)
+                           and time.time() - self._last_bar >= 0.08)
+            if not (self._dirty or stream_busy):
                 continue
             try:
                 with self._lock:
-                    if not self.active or self._view != "stream":
-                        continue
-                    self._bar()
+                    if not self.active:
+                        break
+                    if self._dirty:
+                        self._dirty = False
+                        self._paint_all()
+                    elif stream_busy and self._view == "stream":
+                        self._bar()
+                        self._last_bar = time.time()
                     self._out.flush()
             except Exception:
                 break
@@ -322,10 +341,13 @@ class Screen:
                 self._partial = p
             if len(self._lines) > MAX_LINES:
                 del self._lines[: len(self._lines) - MAX_LINES]
-            self.paint_all()
+            self._dirty = True          # 合并重绘：动画线程 50ms 内统一画，或下个按键立即画
         else:
             self._partial += s
-            self._paint_partial()
+            if self._dirty:
+                self.paint_all()        # 有待画的新行：整屏画一次（顺带画半行）
+            else:
+                self._paint_partial()
 
     def set_partial(self, text):
         """替换当前未换行的半行（流式渲染用；text 可含 ANSI）。"""
@@ -349,7 +371,7 @@ class Screen:
         cw = self._cw()
         out = []
         for line in reversed(self._lines):
-            segs = _wrap(" " + line, cw)
+            segs = _wrap_line(line, cw)
             out.extend(reversed(segs))
             if len(out) >= n:
                 break
@@ -364,7 +386,7 @@ class Screen:
             self._vis_total, self._vis_n, self._vis_cw = 0, 0, cw
         if n > self._vis_n:
             for line in self._lines[self._vis_n:]:
-                self._vis_total += len(_wrap(" " + line, cw))
+                self._vis_total += len(_wrap_line(line, cw))
             self._vis_n = n
         return self._vis_total
 
@@ -378,6 +400,7 @@ class Screen:
         if not self.active:
             return
         with self._lock:
+            self._dirty = False
             self._paint_all()
 
     def _paint_all(self):
