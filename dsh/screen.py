@@ -28,8 +28,11 @@ import unicodedata
 
 from .render import C, c
 
-HINT = "⏎ 发送 · ⇧⏎ 换行 · ^C 中断 · PgUp 回看"
-HINT_SHORT = "PgUp 回看"
+HINT = "⏎ 发送 · ⇧⏎ 换行 · ^C 中断 · PgUp/^P 回看"
+HINT_SHORT = "PgUp/^P 回看"
+# 没有 PgUp/PgDn 的键盘（手机软键盘等）替代键：Ctrl-P/N、Alt/Ctrl+↑↓、Esc 前缀 k/j
+SCROLL_UP_KEYS = ("\x1b[5~", "\x10", "\x1b[1;3A", "\x1b[1;5A")
+SCROLL_DOWN_KEYS = ("\x1b[6~", "\x0e", "\x1b[1;3B", "\x1b[1;5B")
 _SPIN = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 _PASTE_HOLD = 0.05   # 回车后若紧接着还有输入，判为粘贴内容里的换行
 MAX_LINES = 4000     # 历史缓冲上限（逻辑行）
@@ -182,6 +185,7 @@ class Screen:
         self._vis_total = 0          # 视觉行数缓存
         self._vis_n = 0              # 已计入缓存的逻辑行数
         self._vis_cw = 0
+        self._esc_pending = False        # 收到单独的 Esc：下一步 k/j 翻页
         self._lock = threading.RLock()   # 动画线程与主线程的绘制互斥
         self._anim = None                # 后台转轮线程
         self._anim_stop = threading.Event()
@@ -398,8 +402,11 @@ class Screen:
         self._scroll = max(0, min(self._scroll, max_scroll))
         end = total - self._scroll
         start = max(end - avail, 0)
-        visuals = self._tail_visuals(min(end, avail + self._scroll)) if end else []
-        visuals = visuals[: end - start] if end else []
+        if end:
+            # 取 [start, end) 这段视觉行：先拿「从 start 到末尾」的尾巴，再切出前 end-start 行
+            visuals = self._tail_visuals(max(total - start, 0))[: end - start]
+        else:
+            visuals = []
         top = avail - len(visuals)
 
         for r in range(1, avail + 1):
@@ -443,8 +450,11 @@ class Screen:
             except Exception:
                 extra = None
         left = extra or self._status_txt
-        if self._scroll:
-            right = f" ↑ 回看 {self._scroll} 行 · PgDn 返回 "
+        if self._esc_pending:
+            right = " Esc k 上翻 · j 下翻 · g 顶部 "
+            short = " Esc k/j "
+        elif self._scroll:
+            right = f" ↑ 回看 {self._scroll} 行 · PgDn/^N 返回 "
             short = f" ↑ 回看 {self._scroll} 行 "
         else:
             right = " " + HINT
@@ -601,12 +611,47 @@ class Screen:
                 key = _read_key(0.25)
                 if key is None:
                     continue
-                if key == "\x1b[5~":                    # PgUp
+                if self._esc_pending:
+                    # Esc 前缀：单按 Esc 再按 k/j/g（没有 PgUp/PgDn 的键盘用）
+                    self._esc_pending = False
+                    if key == "\x1b":
+                        self._esc_pending = True
+                        continue
+                    low = key.lower()
+                    if low == "k":
+                        self.scroll_page(+1)
+                        continue
+                    if low == "j":
+                        self.scroll_page(-1)
+                        continue
+                    if low == "g":
+                        self._scroll = 10 ** 6
+                        self.scroll_by(0)
+                        continue
+                    need_draw = True
+                if key == "\x1b":                       # 单独的 Esc：进入前缀状态
+                    self._esc_pending = True
+                    need_draw = True
+                    continue
+                if key in SCROLL_UP_KEYS:                # PgUp / ^P / Alt↑ / Ctrl↑
                     self.scroll_page(+1)
                     continue
-                if key == "\x1b[6~":                    # PgDn
+                if key in SCROLL_DOWN_KEYS:              # PgDn / ^N / Alt↓ / Ctrl↓
                     self.scroll_page(-1)
                     continue
+                if len(key) == 2 and key[0] == "\x1b" and key[1].isalpha():
+                    # Esc+k/j/g 紧挨着发来的（两键一次读到）
+                    low = key[1].lower()
+                    if low == "k":
+                        self.scroll_page(+1)
+                        continue
+                    if low == "j":
+                        self.scroll_page(-1)
+                        continue
+                    if low == "g":
+                        self._scroll = 10 ** 6
+                        self.scroll_by(0)
+                        continue
                 need_draw = True
                 if key == "\x1b[200~":               # 括号粘贴：整块插入，内含换行留作软换行
                     pasted = _read_paste(fd)
@@ -702,6 +747,7 @@ class Screen:
     def _clear_input(self):
         """提交后收起输入框：清掉旧输入行，回到满屏历史。"""
         self._scroll = 0
+        self._esc_pending = False
         self._last_input = None
         self._input_rows = 1
         if self.active:

@@ -229,12 +229,96 @@ sc.detach()
     return ok
 
 
+def scroll_keys_test():
+    """没有 PgUp/PgDn 时的替代键：Ctrl-P/N、Esc k/j/g。"""
+    child = r'''
+import sys, time
+sys.path.insert(0, %r)
+from dsh.screen import Screen
+sc = Screen(status=lambda: "deepseek-flash · effort=high · dsh")
+sc.attach()
+for i in range(400):
+    sc.write("line %%d: hello\n" %% i)
+line = sc.input("\u203a ")
+sc.write("got: " + line + "\n")
+time.sleep(0.3)
+sc.detach()
+''' % ROOT
+    rows, cols = 24, 80
+    pid, fd = pty.fork()
+    if pid == 0:
+        fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+        os.execv(sys.executable, [sys.executable, "-c", child])
+    fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+    term = Term(rows, cols)
+
+    def pump(sec):
+        end = time.time() + sec
+        while time.time() < end:
+            r, _, _ = select.select([fd], [], [], 0.05)
+            if r:
+                try:
+                    ch = os.read(fd, 65536)
+                except OSError:
+                    return
+                if not ch:
+                    return
+                term.feed(ch.decode("utf-8", "replace"))
+
+    def first_line():
+        lines = [l for l in term.text().splitlines() if l.strip().startswith("line ")]
+        return lines[0].strip() if lines else ""
+
+    def status():
+        for l in reversed(term.text().splitlines()):
+            if "deepseek-flash" in l:
+                return l
+        return ""
+
+    def ready():
+        # 输入框真的就绪：末行是 › （setraw(TCSAFLUSH) 之前的按键会被丢掉）
+        lines = [l for l in term.text().splitlines() if l.strip()]
+        return bool(lines) and lines[-1].strip().startswith("›")
+
+    def wait_for(pred, timeout=4):
+        end = time.time() + timeout
+        while time.time() < end:
+            if pred():
+                return True
+            pump(0.1)
+        return pred()
+
+    ok = True
+    ok &= wait_for(ready, 8)
+    time.sleep(0.15)
+    os.write(fd, b"\x10")                      # Ctrl-P
+    ok &= wait_for(lambda: first_line().startswith("line 359") and "↑ 回看" in status())
+    os.write(fd, b"\x0e")                      # Ctrl-N
+    ok &= wait_for(lambda: first_line().startswith("line 379") and "↑ 回看" not in status())
+    os.write(fd, b"\x1bk")                     # Esc k
+    ok &= wait_for(lambda: first_line().startswith("line 359"))
+    os.write(fd, b"\x1bj")                     # Esc j
+    ok &= wait_for(lambda: first_line().startswith("line 379"))
+    os.write(fd, b"\x1bg")                     # Esc g 顶部
+    ok &= wait_for(lambda: first_line().startswith("line 1") and "378" in status())
+    print(("PASS " if ok else "FAIL ") + "替代滚动键 Ctrl-P/N、Esc k/j/g"
+          + ("" if ok else " :: first=%r status=%r" % (first_line(), status())))
+    os.write(fd, b"ok\r")
+    pump(0.5)
+    try:
+        os.kill(pid, 9)
+    except OSError:
+        pass
+    return ok
+
+
 def main():
     ok = unit_tests()
     if not ok:
         print("RESULT: FAIL (unit)")
         return 1
     ok = spinner_test() and ok
+    ok = scroll_keys_test() and ok
     ok = e2e(dict(os.environ)) and ok
     print("RESULT: PASS" if ok else "RESULT: FAIL (e2e)")
     return 0 if ok else 1
