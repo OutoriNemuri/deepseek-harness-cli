@@ -22,6 +22,7 @@ import re
 import signal
 import shutil
 import sys
+import threading
 import time
 import unicodedata
 
@@ -181,6 +182,9 @@ class Screen:
         self._vis_total = 0          # 视觉行数缓存
         self._vis_n = 0              # 已计入缓存的逻辑行数
         self._vis_cw = 0
+        self._lock = threading.RLock()   # 动画线程与主线程的绘制互斥
+        self._anim = None                # 后台转轮线程
+        self._anim_stop = threading.Event()
 
     # ---------------------------------------------------------- lifecycle
     def attach(self):
@@ -207,7 +211,27 @@ class Screen:
             pass
         self._status_txt = self._compute_status()
         self.paint_all()
+        self._anim_stop.clear()
+        self._anim = threading.Thread(target=self._animate, name="dsh-spinner", daemon=True)
+        self._anim.start()
         return True
+
+    def _animate(self):
+        """终端不会自己重绘：等待模型时由这个线程每 0.1s 重画底部状态条，
+        让转轮真的转起来、已用秒数按时跳（否则只在流式输出时才动）。"""
+        while not self._anim_stop.wait(0.1):
+            if not self.active:
+                break
+            if self._view != "stream" or not (self._busy or self._up or self._down):
+                continue
+            try:
+                with self._lock:
+                    if not self.active or self._view != "stream":
+                        continue
+                    self._bar()
+                    self._out.flush()
+            except Exception:
+                break
 
     def _die(self, *a):
         self.detach()
@@ -221,6 +245,10 @@ class Screen:
         if not self.active:
             return
         self.active = False
+        self._anim_stop.set()
+        if self._anim is not None and self._anim is not threading.current_thread():
+            self._anim.join(timeout=0.5)
+        self._anim = None
         try:
             # 退出备用屏前把历史倒回主屏，终端自己的 scrollback 也能留一份
             tail = self._lines[-MAX_LINES:]
@@ -345,6 +373,12 @@ class Screen:
     def paint_all(self):
         if not self.active:
             return
+        with self._lock:
+            self._paint_all()
+
+    def _paint_all(self):
+        if not self.active:
+            return
         rows, cols = self._sync_size()
         if self._pending_clear:
             self._pending_clear = False
@@ -391,9 +425,12 @@ class Screen:
         """只重画半行（流式 token 走这里，避免整屏重绘）。"""
         if not self.active or self._view != "stream":
             return
-        rows, cols = self._sync_size()
-        self._line(rows - 2, " " + self._partial)
-        self._out.flush()
+        with self._lock:
+            if not self.active or self._view != "stream":
+                return
+            rows, cols = self._sync_size()
+            self._line(rows - 2, " " + self._partial)
+            self._out.flush()
 
     def redraw(self):
         self.paint_all()
@@ -426,6 +463,10 @@ class Screen:
         self._line(row, text)
 
     def _bar(self):
+        with self._lock:
+            self._bar_unlocked()
+
+    def _bar_unlocked(self):
         rows, cols = self.rows, self.cols
         self._status_row(rows - 1)
         self._frame += 1

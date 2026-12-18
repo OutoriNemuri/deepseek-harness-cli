@@ -191,12 +191,51 @@ def e2e(env):
     return ok
 
 
+def spinner_test():
+    """等待模型（没有流式输出）时，转轮也要自己转：靠后台 0.1s 的动画线程。"""
+    child = r'''
+import sys, time
+sys.path.insert(0, %r)
+from dsh.screen import Screen
+sc = Screen(status=lambda: "deepseek-flash")
+assert sc.attach()
+sc.begin_stream("思考中…")
+time.sleep(0.7)
+sc.end_stream()
+sc.detach()
+''' % ROOT
+    pid, fd = pty.fork()
+    if pid == 0:
+        fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
+        os.execv(sys.executable, [sys.executable, "-c", child])
+    fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
+    data = b""
+    end = time.time() + 3
+    while time.time() < end:
+        r, _, _ = select.select([fd], [], [], 0.1)
+        if r:
+            try:
+                ch = os.read(fd, 65536)
+            except OSError:
+                break
+            if not ch:
+                break
+            data += ch
+            if b"\x1b[?1049l" in data:
+                break
+    frames = {ch for ch in "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏" if ch.encode() in data}
+    ok = len(frames) >= 3
+    print(("PASS " if ok else "FAIL ") + f"等待时转轮自转（看到 {len(frames)} 帧）")
+    return ok
+
+
 def main():
     ok = unit_tests()
     if not ok:
         print("RESULT: FAIL (unit)")
         return 1
-    ok = e2e(dict(os.environ))
+    ok = spinner_test() and ok
+    ok = e2e(dict(os.environ)) and ok
     print("RESULT: PASS" if ok else "RESULT: FAIL (e2e)")
     return 0 if ok else 1
 
