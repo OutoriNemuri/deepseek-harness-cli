@@ -209,7 +209,9 @@ dsh models
 
 ## 工具与审批
 
-Agent 可调用：`web_search`、`web_fetch`、`read_file`、`write_file`、`list_dir`、`run_shell`。
+Agent 可调用：`web_search`、`web_fetch`、`read_file`、`write_file`、`list_dir`、`run_shell`，
+以及 `read_image`（把工作区图片作为内容块交给视觉模型查看，deepseek-flash 支持）和
+`ask_user`（信息不足时向用户提问/给选项，终端里等一行回答，回答作为工具结果回给模型）。
 `run_shell` 与 `write_file` 默认**每次执行前询问**（`y` 允许、`a` 本次会话总是允许）。
 `--yes` / `/yolo on` 可关闭审批，仅建议在沙箱中使用。
 

@@ -3,6 +3,8 @@
   web_search  -> POST /v1/tools/search   (count/need_content/ori_question)
   web_fetch   -> POST /v1/tools/fetch
   read_file / write_file / list_dir
+  read_image  -> 把工作区图片作为 image 内容块回给模型（需视觉模型，如 deepseek-flash）
+  ask_user    -> 向用户提问并等待回答（澄清需求用）
   run_shell   -> requires approval unless auto-approved
 """
 from __future__ import annotations
@@ -13,6 +15,7 @@ import subprocess
 import sys
 
 from .client import APIError
+from .content import inline_image_block, validate_detail
 
 MAX_TOOL_OUTPUT = 24000  # chars handed back to the model per tool result
 
@@ -56,6 +59,26 @@ def approval_prompt(name, args):
     return (ans in ("y", "yes"), False)
 
 
+def stdin_ask(question, options=None):
+    """终端里向用户提问（REPL 有底部界面时会换成自己的实现）。"""
+    opts = [str(o) for o in (options or [])]
+    print(f"\n\033[33m❓ {question}\033[0m")
+    for i, o in enumerate(opts, 1):
+        print(f"  {i}. {o}")
+    sys.stdout.flush()
+    try:
+        ans = input("  回答› ").strip()
+    except EOFError:
+        return "（用户没有回答）"
+    except KeyboardInterrupt:
+        return "（用户中断了回答）"
+    if not ans:
+        return "（用户直接回车，未作答）"
+    if ans.isdigit() and 1 <= int(ans) <= len(opts):
+        return f"{ans}. {opts[int(ans) - 1]}"
+    return ans
+
+
 class ToolRegistry:
     def __init__(self, client, workspace=".", allow_shell=True, extra=None,
                  search_state=None):
@@ -63,12 +86,15 @@ class ToolRegistry:
         self.workspace = os.path.abspath(workspace or ".")
         self.allow_shell = allow_shell
         self.search_state = search_state if search_state is not None else {}
+        self.ask = stdin_ask           # ask_user 的实现：REPL 会换成带底部界面的版本
         self.handlers = {
             "web_search": self._web_search,
             "web_fetch": self._web_fetch,
             "read_file": self._read_file,
             "write_file": self._write_file,
             "list_dir": self._list_dir,
+            "read_image": self._read_image,
+            "ask_user": self._ask_user,
         }
         if allow_shell:
             self.handlers["run_shell"] = self._run_shell
@@ -117,6 +143,25 @@ class ToolRegistry:
                 "parameters": {"type": "object", "properties": {
                     "path": {"type": "string", "description": "默认工作区根目录"}}}}},
         ]
+        s.append({"type": "function", "function": {
+            "name": "read_image",
+            "description": ("读取工作区内的图片文件（JPEG/PNG/GIF/WebP）并把图片本身交给模型查看，"
+                            "用于理解截图、图表、照片。需要视觉模型（deepseek-flash 支持，"
+                            "deepseek-v4-pro 不支持）。"),
+            "parameters": {"type": "object", "properties": {
+                "path": {"type": "string", "description": "工作区内的图片路径"},
+                "detail": {"type": "string", "enum": ["low", "high", "original", "auto"],
+                           "description": "可选：图像细节档位"},
+            }, "required": ["path"]}}})
+        s.append({"type": "function", "function": {
+            "name": "ask_user",
+            "description": ("向用户提问并等待回答。信息不足、需求有歧义、或需要在几种方案里让用户"
+                            "选择时使用；不要用它确认可以直接从上下文推断的事情。"),
+            "parameters": {"type": "object", "properties": {
+                "question": {"type": "string", "description": "要问用户的问题（简洁明确）"},
+                "options": {"type": "array", "items": {"type": "string"},
+                            "description": "可选：给用户的候选选项，用户也可以自由作答"},
+            }, "required": ["question"]}}})
         if self.allow_shell:
             s.append({"type": "function", "function": {
                 "name": "run_shell",
@@ -142,7 +187,9 @@ class ToolRegistry:
             if always:
                 self.requires_approval.discard(name)
         try:
-            return _truncate(fn(**args))
+            out = fn(**args)
+            # read_image 之类的工具返回内容块列表（含图片），原样交给模型，不走文本截断
+            return out if isinstance(out, list) else _truncate(out)
         except TypeError as e:
             return f"ERROR: 参数不匹配 ({e})"
         except (APIError, ValueError, FileNotFoundError, PermissionError) as e:
@@ -212,6 +259,28 @@ class ToolRegistry:
                 except OSError:
                     out.append(name)
         return "\n".join(out) or "（空目录）"
+
+    def _read_image(self, path, detail=None):
+        p = self._safe_path(path)
+        if not os.path.exists(p):
+            return f"ERROR: 图片不存在: {path}"
+        if os.path.isdir(p):
+            return f"ERROR: 这是目录不是图片: {path}"
+        try:
+            block = inline_image_block(p, validate_detail(detail))
+        except (ValueError, OSError) as e:
+            return f"ERROR: {e}"
+        rel = os.path.relpath(p, self.workspace)
+        size = os.path.getsize(p)
+        return [{"type": "text",
+                 "text": f"图片 {rel}（{size:,} 字节）如下，请直接看图回答。"},
+                block]
+
+    def _ask_user(self, question, options=None):
+        if not self.ask:
+            return "ERROR: 当前环境不支持向用户提问"
+        answer = self.ask(str(question), options)
+        return f"用户回答：{answer}"
 
     def _run_shell(self, command, timeout=60):
         timeout = max(1, min(int(timeout or 60), 600))

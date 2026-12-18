@@ -259,7 +259,15 @@ class Agent:
             out = self.registry.invoke(name, args, approve=self.approve,
                                        auto_approve=self.auto_approve)
             if self.stream:
-                self._emit(f"\033[2m   → {clip(out, 200)}\033[0m\n")
+                if isinstance(out, list):
+                    # 内容块列表（如 read_image）：只显示文字部分，不把 base64 糊到屏幕上
+                    text = " ".join(b.get("text", "") for b in out
+                                    if isinstance(b, dict) and b.get("type") == "text")
+                    n_img = sum(1 for b in out if isinstance(b, dict) and b.get("type") != "text")
+                    shown = text or f"[{n_img} 个内容块]"
+                    self._emit(f"\033[2m   → {clip(shown, 200)}\033[0m\n")
+                else:
+                    self._emit(f"\033[2m   → {clip(out, 200)}\033[0m\n")
             # Docs: tool message content may be str or content blocks (images allowed).
             self.messages.append({"role": "tool", "tool_call_id": call_id, "content": out})
 

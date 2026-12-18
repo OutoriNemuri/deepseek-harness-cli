@@ -1238,6 +1238,7 @@ class Repl:
         self.client = make_client(args)
         ws = getattr(args, "workspace", None) or os.getcwd()
         self.registry = ToolRegistry(self.client, workspace=ws, allow_shell=True)
+        self.registry.ask = self._ask_user
         self.ledger = UsageLedger()
         self.system = getattr(args, "system", None) or _default_system(ws)
         if _reminder_cfg(args) is not None:
@@ -1510,6 +1511,25 @@ class Repl:
         ok = always or ans in ("y", "yes")
         self.screen.write(c(("✓ 允许" if ok else "✗ 已拒绝") + "\n", C.GREEN if ok else C.RED))
         return ok, False
+
+    def _ask_user(self, question, options=None):
+        """ask_user 工具的实现：在终端里问用户，等一行回答。"""
+        if not self.screen.active:
+            from .tools import stdin_ask
+            return stdin_ask(question, options)
+        opts = [str(o) for o in (options or [])]
+        self.screen.write("\n" + c("❓ " + str(question), C.YELLOW) + "\n")
+        for i, o in enumerate(opts, 1):
+            self.screen.write(f"  {i}. {o}\n")
+        try:
+            ans = self.screen.input("  回答› ").strip()
+        except (EOFError, KeyboardInterrupt):
+            return "（用户没有回答）"
+        if not ans:
+            return "（用户直接回车，未作答）"
+        if ans.isdigit() and 1 <= int(ans) <= len(opts):
+            return f"{ans}. {opts[int(ans) - 1]}"
+        return ans
 
     def shell(self, cmd):
         import subprocess
