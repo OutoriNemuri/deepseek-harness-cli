@@ -55,6 +55,17 @@ def unit_tests():
     rebuilt = SS.rebuild_after_compact(sy2, "摘要", tail2)
     check(SS.estimate_tokens(rebuilt) < SS.estimate_tokens(big), "压缩后 token 估算下降")
 
+    # 软换行继承颜色（否则续行丢色）
+    from dsh.screen import _wrap, _ANSI, cell_width
+    colored = "\033[36m" + "很长的一行彩色文字" * 4 + "\033[0m"
+    segs = _wrap(colored, 16)
+    check(len(segs) > 1 and all(seg.startswith("\033[36m") for seg in segs),
+          "软换行：每一段都带当前颜色")
+    check(all(cell_width(_ANSI.sub("", seg)) <= 16 for seg in segs), "软换行：每段宽度不超限")
+    mixed = "\033[1;33m黄\033[0;32m" + "绿" * 30
+    segs2 = _wrap(mixed, 10)
+    check(all(seg.startswith("\033[32m") for seg in segs2[1:]), "软换行：复位后的新颜色继承正确")
+
     # checkpoints
     SS.UNDO_PATH = tempfile.mktemp(suffix=".json")
     SS.clear_checkpoints()

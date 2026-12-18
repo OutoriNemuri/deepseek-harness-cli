@@ -74,22 +74,44 @@ def _fit(s, width):
     return t + " " * max(width - cell_width(t), 0)
 
 
+def _sgr_update(style, seq):
+    """更新「当前生效的 SGR 样式」：用于软换行时把颜色带到续行。"""
+    if not (seq.startswith("\033[") and seq.endswith("m")):
+        return style
+    params = seq[2:-1]
+    if params in ("", "0"):
+        return ""
+    parts = params.split(";")
+    if "0" in parts:
+        idx = max(k for k, v in enumerate(parts) if v == "0")
+        rest = [v for v in parts[idx + 1:] if v != ""]
+        return "\033[" + ";".join(rest) + "m" if rest else ""
+    return style + seq
+
+
 def _wrap(line, limit):
-    """把一行按显示宽度软换行（ANSI 序列整体带走，不占宽度）。"""
+    """把一行按显示宽度软换行（ANSI 序列整体带走，不占宽度）。
+
+    续行会补上换行时仍然生效的 SGR 样式（否则只有第一段有颜色）。
+    """
     if limit <= 0:
         return [line]
     out, cur, w, i = [], [], 0, 0
+    style = ""
     while i < len(line):
         m = _ANSI.match(line, i)
         if m:
-            cur.append(m.group(0))
+            seq = m.group(0)
+            cur.append(seq)
+            style = _sgr_update(style, seq)
             i = m.end()
             continue
         ch = line[i]
         cw = cell_width(ch)
         if w + cw > limit and w:
             out.append("".join(cur))
-            cur, w = [], 0
+            cur = [style] if style else []
+            w = 0
         cur.append(ch)
         w += cw
         i += 1
