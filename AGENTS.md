@@ -88,3 +88,10 @@ python3 -m compileall -q dsh && dsh doctor
   `chatbot.validate_messages` 是发请求前的预检，改动消息拼装后要跑一次。
 - 朗读（`live.py`）永远不能影响对话：worker 里所有异常只打一行提示；播放器缺失时静默降级。
   打断朗读走 SIGINT handler，**只在生成期间生效**，生成结束必须恢复 `default_int_handler`。
+
+---
+
+## 版本与提交约定
+
+- 每次改动都要把 `dsh/__init__.py` 的 `__version__` 升一个次版本号（1.6.0 → 1.6.1 之类）。
+- 每个改动单独 `git commit`，提交信息以 `<version>: <一句话>` 开头。

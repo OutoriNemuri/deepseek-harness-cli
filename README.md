@@ -199,6 +199,9 @@ dsh models
 | `/title on\|off` | 会话标题 |
 | `/file <file-id>` | 附加 Files API 文件 |
 | `/usage` | 本会话 token 与费用 |
+| `/cost` | **分模型费用明细表**（请求数 / tokens / 费用 + 输入命中明细） |
+| `/undo [n]` | **回滚到上一轮之前**（每轮发送前自动存检查点，可连续回滚，上限 50 步） |
+| `/compact [n]` | **压缩上下文**：把早期消息摘要成一段，只保留最近 n 条 user 消息（默认 2） |
 | `/search` `/fetch` | 不进模型直接调接口 |
 | `/history` `/save` `/load` `/new` | 会话管理 |
 | `/!<cmd>` | 直接执行 shell |
@@ -234,8 +237,22 @@ dsh/
   content.py  图片/文件内容块（三种传图方式、大小与格式校验）
   usage.py    token 统计、缓存命中、价格与高峰/空闲判定
   render.py   终端渲染（Markdown、表格、spinner）
+  screen.py   常驻底部 TUI（状态行 / 输入框 / 流式状态条 / 历史回看）
+  mdterm.py   流式 Markdown → ANSI
+  session.py  上下文压缩、/undo 检查点、分模型费用报告
   cli.py      子命令 + REPL
 ```
+
+## 会话管理（/undo · /compact · /cost）
+
+- **`/undo [n]`**：每轮发送前把 `messages` 快照到 `~/.config/dsh/undo.json`（`DSH_UNDO` 可覆盖），
+  `/undo` 弹出最后一个检查点并恢复；`/undo 3` 连退 3 步。上限 50 个检查点。
+- **`/compact [n]`**：把「最近 n 条 user 消息之前」的旧对话（含工具结果）拼成一段，
+  让模型生成 ≤600 字摘要，替换成一条 `【早期对话摘要】` assistant 消息；尾部从 user 消息起
+  连续保留，避免 assistant/tool 顺序错位。压缩前的完整上下文会先存一份检查点，可用 `/undo` 撤回。
+- **`/cost`**：按模型汇总本会话的请求数、token、费用（空闲/高峰按当前时段估算）。
+  命令行等价物：`dsh cost <session.json>`，读 `/save`（或 `chat --save`）保存的会话及其同名
+  `.usage.json` 侧车；`--json` 输出机读结果，`--model` 可覆盖模型。
 
 ## 已知边界
 

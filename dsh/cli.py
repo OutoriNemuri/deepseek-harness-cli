@@ -249,7 +249,10 @@ def cmd_agent(args, prompt):
     print()
     _after_turn(res, b, client, args)
     if getattr(args, "save", None):
-        _save_messages(agent.messages, args.save)
+        led = UsageLedger()
+        if res.get("usage"):
+            led.add(b.model, res["usage"])
+        _save_messages(agent.messages, args.save, ledger=led)
         print_ok(f"会话已保存到 {args.save}")
     return res
 
@@ -285,9 +288,27 @@ def _default_system(workspace):
     )
 
 
-def _save_messages(messages, path):
+def _save_messages(messages, path, ledger=None):
     with open(path, "w", encoding="utf-8") as f:
         json.dump(messages, f, ensure_ascii=False, indent=2)
+    # usage 侧车：<session>.usage.json（不混进 messages，--history 仍可直接加载）
+    if ledger is not None:
+        try:
+            side = os.path.splitext(path)[0] + ".usage.json"
+            with open(side, "w", encoding="utf-8") as f:
+                json.dump(ledger.entries, f, ensure_ascii=False, indent=2)
+        except OSError:
+            pass
+
+
+def _load_usage(path):
+    side = os.path.splitext(path)[0] + ".usage.json"
+    try:
+        with open(side, encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, list) else []
+    except (OSError, json.JSONDecodeError):
+        return []
 
 
 # ---- search / fetch
@@ -681,6 +702,49 @@ def cmd_anthropic(args):
 
 
 # ---- usage / cost
+def cmd_cost(args):
+    """dsh cost <session.json>：读取 /save 的会话 + 同名 .usage.json 侧车，算费用。"""
+    from . import session as SS
+    path = args.session
+    if not os.path.exists(path):
+        print_error(f"文件不存在: {path}")
+        raise SystemExit(2)
+    messages = _load_messages(path)
+    entries = _load_usage(path)
+    model_override = getattr(args, "model", None)
+    if model_override:
+        model_override = P.canonical_model(model_override)
+    if not entries:
+        if messages:
+            print_meta("该会话没有 .usage.json 侧车，费用无法精确计算。")
+            print_meta("提示：/save 与 chat --save 现在会自动写 <会话>.usage.json；"
+                       "老会话可用 dsh usage --tokens N 粗估。")
+            return
+        print_meta("会话为空")
+        return
+    led = UsageLedger()
+    for e in entries:
+        led.add(model_override or e.get("model") or "deepseek-flash", e.get("usage") or {})
+    s = led.summary()
+    if args.json:
+        print(json.dumps({
+            "session": path,
+            "messages": len(messages),
+            "requests": s["requests"],
+            "tokens": s["tokens"],
+            "cost": round(s["cost"], 8),
+            "by_model": s["by_model"],
+        }, ensure_ascii=False, indent=2))
+        return
+    rows = SS.cost_report(led)
+    table(rows, ["model", "请求", "tokens", "费用"], right_align=(1, 2, 3))
+    t = s["tokens"]
+    print_meta(f"会话：{path}（{len(messages)} 条消息，{s['requests']} 次模型调用）")
+    print_meta(f"输入 {t['prompt']:,}（命中 {t['hit']:,} / 未命中 {t['miss']:,}）"
+               f" · 输出 {t['completion']:,}（思维链 {t['reasoning']:,}）")
+    print_meta(f"费用按当前时段（{period_name()}）单价估算，仅供对账参考")
+
+
 def cmd_usage(args):
     pnow = period_name()
     print(c(f"当前时段：{pnow}（北京时间，高峰 周一至周五 9-12 / 14-18，不含法定节假日）", C.BOLD))
@@ -1064,6 +1128,9 @@ HELP = """
   /yolo on|off          shell/写文件免审批
   /new                  清空上下文
   /history [n]          查看最近 n 条消息
+  /undo                 回滚到上一轮之前（可连续回滚，上限 50 步）
+  /cost                 分模型费用与 token 明细
+  /compact [n]          把旧消息摘要成一段，只保留最近 n 条消息（默认 2）
   /save <path>          保存会话 JSON
   /load <path>          载入会话 JSON
   /image <path|url>     给下一条消息附加图片（可多次）
@@ -1326,6 +1393,12 @@ class Repl:
                 print_error(str(e))
                 return
             self.pending_images, self.pending_files = [], []
+        # /undo 检查点：每轮发送前快照一次（含 system 消息与附件占位）
+        try:
+            from . import session as SS
+            SS.push_checkpoint(self.messages, text)
+        except Exception:
+            pass
         b = self.builder()
         errs = b.validate()
         if errs:
@@ -1437,6 +1510,92 @@ class Repl:
         except Exception as e:
             print_error(str(e))
 
+    # ------------------------------------------------------- session tools
+    def show_cost(self):
+        """分模型费用明细：/cost，数据来自本会话的 UsageLedger。"""
+        from . import session as SS
+        s = self.ledger.summary()
+        if not s["requests"]:
+            print_meta("本会话还没有用量（/usage 看总览）")
+            return
+        rows = SS.cost_report(self.ledger)
+        table(rows, ["model", "请求", "tokens", "费用"], right_align=(1, 2, 3))
+        t = s["tokens"]
+        print_meta(f"输入 {t['prompt']:,}（缓存命中 {t['hit']:,} / 未命中 {t['miss']:,}）"
+                   f" · 输出 {t['completion']:,}（思维链 {t['reasoning']:,}）")
+        print_meta("单价按北京时间区分空闲/高峰；每次调用按当时时段计费")
+
+    def undo(self, rest):
+        """回滚到上一轮之前。rest 为数字时连续回滚 n 步。"""
+        from . import session as SS
+        steps = 1
+        if rest.strip().isdigit():
+            steps = max(1, int(rest.strip()))
+        data = SS.load_checkpoints()
+        if not data:
+            print_meta("没有可回滚的检查点（每轮发送前会自动保存）")
+            return
+        restored = None
+        for _ in range(steps):
+            item = SS.pop_checkpoint()
+            if item is None:
+                break
+            restored = item
+        if restored is None:
+            print_meta("没有可回滚的检查点")
+            return
+        self.messages = restored.get("messages") or []
+        self.pending_images, self.pending_files = [], []
+        left = len(SS.load_checkpoints())
+        said = (restored.get("text") or "").replace("\n", " ")
+        print_ok(f"已回滚到「{said[:60]}」之前的 {len(self.messages)} 条消息（剩余 {left} 个检查点）")
+
+    def compact(self, rest):
+        """把较早的消息摘要成一段，只保留最近 n 条 user/assistant。"""
+        from . import session as SS
+        keep = 2
+        if rest.strip().isdigit():
+            keep = max(1, int(rest.strip()))
+        system, head, tail = SS.compact_messages(self.messages, keep_tail=keep)
+        if not head:
+            print_meta(f"消息太少，无需压缩（当前 {len(self.messages)} 条，保留 {len(tail)} 条）")
+            return
+        before = SS.estimate_tokens(self.messages)
+        text = SS.transcript_for_summary(head)
+        if not text.strip():
+            print_meta("待压缩的消息没有文本内容")
+            return
+        msgs = []
+        sys_txt = "\n".join(str(m.get("content") or "") for m in system) or None
+        if sys_txt:
+            msgs.append({"role": "system", "content": sys_txt})
+        msgs.append({"role": "user", "content": text})
+        msgs.append({"role": "user", "content": SS.COMPACT_PROMPT})
+        try:
+            b = self.builder()
+            b.tools = None
+            body = b.chat(msgs, stream=False)
+            with Spinner("压缩上下文中"):
+                resp = self.client.chat(body, stream=False)
+        except (APIError, ValueError) as e:
+            print_error(f"压缩失败：{e}")
+            return
+        msg = ((resp.get("choices") or [{}])[0].get("message") or {})
+        summary = (msg.get("content") or "").strip()
+        if not summary:
+            print_error("模型没有返回摘要，上下文保持不变")
+            return
+        usage = _norm(resp.get("usage"))
+        if usage:
+            self.ledger.add(b.model, usage)
+        SS.push_checkpoint(self.messages, "/compact")
+        self.messages = SS.rebuild_after_compact(system, summary, tail)
+        after = SS.estimate_tokens(self.messages)
+        print_ok(f"上下文已压缩：{len(head)} 条旧消息 → 1 段摘要"
+                 f"（保留 {len(tail)} 条），约 {before:,} → {after:,} tokens")
+        print_meta("── 摘要 ──")
+        render_md(summary)
+
     # ------------------------------------------------------------ commands
     def command(self, line):
         parts = line[1:].split(None, 1)
@@ -1509,7 +1668,7 @@ class Repl:
         elif cmd == "save":
             if not rest:
                 rest = time.strftime("dsh-session-%Y%m%d-%H%M%S.json")
-            _save_messages(self.messages, rest)
+            _save_messages(self.messages, rest, ledger=self.ledger)
             print_ok(f"已保存 {len(self.messages)} 条消息到 {rest}")
         elif cmd == "load":
             try:
@@ -1539,6 +1698,12 @@ class Repl:
             print(f"  合计 {t['total']:,} tokens ≈ ¥{s['cost']:.6f}")
             for m, v in s["by_model"].items():
                 print_meta(f"  {m}: {v['requests']} 次 · {v['total']:,} tokens · ¥{v['cost']:.6f}")
+        elif cmd == "cost":
+            self.show_cost()
+        elif cmd == "undo":
+            self.undo(rest)
+        elif cmd == "compact":
+            self.compact(rest)
         elif cmd == "search":
             if not rest:
                 print_meta("用法: /search <query>")
@@ -1866,6 +2031,11 @@ def build_parser():
     s.add_argument("--tokens", type=int, help="按给定输入 token 数估算")
     s.add_argument("--model", default="deepseek-flash")
 
+    s = sub.add_parser("cost", help="估算会话费用：dsh cost <session.json>（/save 保存的文件）")
+    s.add_argument("session", help="会话 JSON（dsh /save 或 chat --save 保存的 messages）")
+    s.add_argument("--model", default=None, help="覆盖模型（默认按消息里的 model 字段，否则 deepseek-flash）")
+    s.add_argument("--json", action="store_true", help="输出 JSON")
+
     s = sub.add_parser("config", help="读写 ~/.config/dsh/config.json")
     s.add_argument("action", choices=["list", "get", "set", "unset", "path"])
     s.add_argument("key", nargs="?")
@@ -1908,6 +2078,7 @@ def main(argv=None):
         "read": cmd_read,
         "models": cmd_models,
         "usage": lambda a: _usage_dispatch(a),
+        "cost": cmd_cost,
         "config": cmd_config,
         "doctor": cmd_doctor,
     }
