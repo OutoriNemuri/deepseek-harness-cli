@@ -28,6 +28,7 @@ import unicodedata
 from .render import C, c
 
 HINT = "⏎ 发送 · ⇧⏎ 换行 · ^C 中断 · PgUp 回看"
+HINT_SHORT = "PgUp 回看"
 _SPIN = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 _PASTE_HOLD = 0.05   # 回车后若紧接着还有输入，判为粘贴内容里的换行
 MAX_LINES = 4000     # 历史缓冲上限（逻辑行）
@@ -385,10 +386,19 @@ class Screen:
         left = extra or self._status_txt
         if self._scroll:
             right = f" ↑ 回看 {self._scroll} 行 · PgDn 返回 "
+            short = f" ↑ 回看 {self._scroll} 行 "
         else:
             right = " " + HINT
+            short = " " + HINT_SHORT
+        # 窄屏：右侧提示先降级为短版，仍放不下就整条省略，保证左侧状态至少 12 列
         room = self.cols - 1 - cell_width(right)
-        left = " " + _fit(left, max(room, 10))
+        if room < 12:
+            right = short if cell_width(short) else ""
+            room = self.cols - 1 - cell_width(right)
+        if room < 12:
+            right = ""
+            room = self.cols - 1
+        left = " " + _fit(left, max(room, 1))
         pad = max(self.cols - cell_width(left) - cell_width(right), 0)
         text = c(left, C.YELLOW if extra else C.GRAY) + " " * pad + c(right, C.GRAY)
         self._line(row, text)

@@ -213,7 +213,11 @@ class Agent:
                         else:
                             self._emit(res.content)
                     if self.stream:
-                        print()
+                        efn = self.display.get("stream_end")
+                        if efn is not None:
+                            efn()
+                        else:
+                            print()
                     if refusal:
                         notice(CB.REFUSAL_HINT)
                         if res.content:

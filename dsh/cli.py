@@ -1215,6 +1215,15 @@ class _StreamView:
         self.md.flush()
         self.screen.reset_partial()
 
+    def end(self):
+        """流式回答结束：先把 Markdown 残留的半行冲成正式行，再补一个空行。
+
+        必须在这里 flush —— 若让 agent 的 print() 先把半行提交，随后的
+        md.flush() 会把同一行再写一遍（尾行重复的 bug）。
+        """
+        self.finish()
+        self.screen.write("\n")
+
     def reset(self):
         self.md = self.md.__class__(self._on_line, self._on_partial,
                                     width=max(self.screen.cols - 2, 20))
@@ -1469,7 +1478,8 @@ class Repl:
         return {"write": self.screen.write, "phase": self.screen.busy,
                 "tokens": self.screen.tokens,
                 "reason": self._view.reason, "content": self._view.content,
-                "content_begin": self._view.content_begin, "block": self._view.block}
+                "content_begin": self._view.content_begin, "block": self._view.block,
+                "stream_end": self._view.end}
 
     def _last_assistant(self):
         for m in reversed(self.messages):
@@ -1558,7 +1568,9 @@ class Repl:
             keep = max(1, int(rest.strip()))
         system, head, tail = SS.compact_messages(self.messages, keep_tail=keep)
         if not head:
-            print_meta(f"消息太少，无需压缩（当前 {len(self.messages)} 条，保留 {len(tail)} 条）")
+            n_user = sum(1 for m in self.messages if m.get("role") == "user")
+            print_meta(f"消息太少，无需压缩：现有 {n_user} 条 user 消息，"
+                       f"要保留最近 {keep} 条至少需要 {keep + 1} 条")
             return
         before = SS.estimate_tokens(self.messages)
         text = SS.transcript_for_summary(head)
