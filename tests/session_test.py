@@ -137,10 +137,26 @@ def e2e(env):
         lines = [l for l in term.text().splitlines() if l.strip()]
         return bool(lines) and lines[-1].strip().startswith("›")
 
+    def settle(timeout=5):
+        """等屏幕稳定且输入框就绪，再发键（TCSAFLUSH 会丢弃中途/提前的输入）。"""
+        end = time.time() + timeout
+        last = None
+        stable_since = None
+        while time.time() < end:
+            pump(lambda: False, 0.05)
+            cur = term.text()
+            if ready() and cur == last:
+                if stable_since is None:
+                    stable_since = time.time()
+                elif time.time() - stable_since >= 0.3:
+                    return True
+            else:
+                stable_since = None
+            last = cur
+        return ready()
+
     def send(text):
-        # 等输入框真正就绪再发：tty.setraw(TCSAFLUSH) 会丢弃还没读走的输入
-        pump(lambda: ready(), 10)
-        time.sleep(0.15)
+        settle()
         os.write(fd, text.encode())
 
     ok = True
@@ -151,10 +167,8 @@ def e2e(env):
             send("你好")
             pump(lambda: "你好" in term.text(), 5)
             send("\r")
-            ok &= pump(lambda: "total 30" in term.text() and term.text().rstrip().endswith("›")
-                       or "total 30" in term.text(), 15)
-            time.sleep(0.5)
-            pump(lambda: False, 1.5)
+            ok &= pump(lambda: term.text().count("total 30") >= i + 1, 20)
+            settle()
         # /cost
         send("/cost\r")
         ok &= pump(lambda: "合计" in term.text(), 10)

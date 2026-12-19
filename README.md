@@ -203,6 +203,7 @@ dsh models
 | `/memory [on\|off\|show\|search <词>]` | 长期记忆目录状态 / 开关注入 / 查看 GLOBAL.md / 检索 |
 | `/remember <内容>` | 追加一条到今日记忆日志 |
 | `/skills [on\|off\|show <name>]` | 技能目录列表 / 开关注入 / 查看某个技能 |
+| `/acp [on\|off\|status\|prune <start> <end> <摘要>\|decompress <bN>\|search <词>\|reset]` | ACP-lite：模型驱动的上下文压缩（开关 / 状态 / 手动操作） |
 | `/cost` | **分模型费用明细表**（请求数 / tokens / 费用 + 输入命中明细） |
 | `/undo [n]` | **回滚到上一轮之前**（每轮发送前自动存检查点，可连续回滚，上限 50 步） |
 | `/compact [n]` | **压缩上下文**：把早期消息摘要成一段，只保留最近 n 条 user 消息（默认 2） |
@@ -215,7 +216,8 @@ dsh models
 Agent 可调用：`web_search`、`web_fetch`、`read_file`、`write_file`、`list_dir`、`run_shell`，
 以及 `read_image`（把工作区图片作为内容块交给视觉模型查看，deepseek-flash 支持）、
 `ask_user`（信息不足时向用户提问/给选项，终端里等一行回答，回答作为工具结果回给模型）、
-`memory_write` / `memory_get`（长期记忆目录）和 `load_skill`（读取技能说明）。
+`memory_write` / `memory_get`（长期记忆目录）、`load_skill`（读取技能说明），
+以及开启 ACP-lite 后的 `compress` / `decompress` / `search_context` / `acp_status`。
 `run_shell` 与 `write_file` 默认**每次执行前询问**（`y` 允许、`a` 本次会话总是允许）。
 `--yes` / `/yolo on` 可关闭审批，仅建议在沙箱中使用。
 
@@ -249,6 +251,7 @@ dsh/
   session.py  上下文压缩、/undo 检查点、分模型费用报告
   memory.py   长期记忆目录（GLOBAL.md + YYYY-MM-DD.md）
   skills.py   技能目录（SKILL.md frontmatter 解析 + 索引/加载）
+  acp.py      ACP-lite：压缩块账本 / 表面投影 / 范围校验 / nudge / 四个工具
   cli.py      子命令 + REPL
 ```
 
@@ -280,6 +283,38 @@ dsh/
   环境变量 `DSH_MEMORY=0` / `DSH_SKILLS=0`，REPL 内 `/memory on|off`、`/skills on|off`。
 - 状态行会显示上下文占用（如 `ctx 3%`，≥80% 时带 `!` 提示该 `/compact` 了）；
   流式输出按 50ms 合并重绘，换行结果带缓存。
+
+## ACP-lite：模型驱动的上下文压缩（默认关）
+
+借鉴 [billion-context](https://github.com/ranxianglei/billion-context) / [acp-kernel](https://github.com/ranxianglei/acp-kernel)
+的 ACP（Active Context Pruning）思路：**压缩什么时候发生、压什么、写成什么摘要，都由模型决定**；
+harness 只在上下文吃紧时给一条 nudge 提示，从不自动压缩。原文永远保留在 `messages` 日志里。
+
+```
+/acp on       启动 ACP-lite（也可 --acp / 配置 {"acp": true} / DSH_ACP=1）
+```
+
+- **账本**：每压一次记一个块 `b1, b2 …`（覆盖 1 起始的消息序号 `mN…mM`，含两端）；发给模型的
+  messages 由 `Ledger.surface()` 投影：块区间替换成一条「模型自写摘要」节点（带 `[模型自写摘要]` 来源标注），
+  其余原文不动。
+- **模型工具**：
+  - `compress(start, end, summary)`：把旧消息压成模型自己写的摘要。边界自动对齐 tool_calls / tool 结果；
+    拒绝 system、最新一条用户消息及其之后（当前回合）、与已有块重叠的范围。
+  - `decompress(id, offset, limit)`：只读恢复原文，按字符预算分页。
+  - `search_context(query, limit)`：在块摘要与原文里按关键词（空格 = AND）搜索。
+  - `acp_status()`：占用分解（text / tool / summary）、块账本、阈值状态、当前可压缩范围（mN）。
+- **nudge（只建议）**：每个 Agent 请求前按 `估算 tokens / 上下文窗口` 判阈值
+  （默认 min 0.45 / max 0.70 / emergency 0.85）；命中时把提示临时追加到**本次请求的 system 副本**，
+  不写进历史；普通提示每回合最多 1 次，紧急提示每回合最多 3 次。
+- **命令**：`/acp on|off`（开关注入与工具）、`/acp status`、`/acp prune <start> <end> <摘要>`、
+  `/acp decompress <bN>`、`/acp search <词>`、`/acp reset`（清空账本）。
+- **配置**：`{"acp": true}` 开关、`{"acp_window": 128000}` 覆盖窗口（默认取模型 context_window，
+  如 1048576）、`{"acp_pcts": {"min":0.45,"max":0.70,"emergency":0.85}}`。
+- **持久化**：`/save` 同时写 `<会话>.acp.json` 侧车，`/load` 还原；`/undo` 的检查点也带账本；
+  `/compact`、`/new` 会清空账本（消息序号重排后旧块失效）。
+- **状态行**：开启后显示 `acp` 或 `acp×块数`；`ctx N%` 也按投影后的表面计算。
+- **未实现（phase 2）**：tier-2/3 蒸馏、上下文超窗自动救援、可配置提示词模板、运行时热改设置、
+  AGENTS/skill 注入行屏障（本 CLI 没有宿主注入这类行）。
 
 ## 已知边界
 

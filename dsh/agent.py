@@ -34,7 +34,7 @@ class Agent:
     def __init__(self, client: Client, builder: P.RequestBuilder, registry: ToolRegistry,
                  messages=None, stream=True, max_rounds=25, verbose=False,
                  approve=None, system=None, auto_approve=False,
-                 speech=None, reminder=None, display=None):
+                 speech=None, reminder=None, display=None, nudge=None):
         self.client = client
         self.b = builder
         self.registry = registry
@@ -49,6 +49,9 @@ class Agent:
         self.reminder = reminder      # {"location","platform","language"} 或 None
         # REPL 的底部界面：{"write": fn, "phase": fn, "tokens": fn}；缺省直写 stdout
         self.display = display or {}
+        # ACP：每轮请求前的 nudge 钩子（callable(messages) -> str | None）。
+        # 返回的文本只追加到本次请求的 system 副本，不写进历史。
+        self.nudge = nudge
         if system and not any(m.get("role") == "system" for m in self.messages):
             self.messages.insert(0, {"role": "system", "content": system})
 
@@ -71,11 +74,28 @@ class Agent:
         if fn is not None:
             fn(**kw)
 
+    def _request_messages(self):
+        """发给模型的 messages：有 ACP nudge 时给 system 加一段（不改历史）。"""
+        nudge = None
+        if callable(self.nudge):
+            try:
+                nudge = self.nudge(self.messages)
+            except Exception:
+                nudge = None
+        if not nudge:
+            return self.messages
+        msgs = [dict(m) for m in self.messages]
+        if msgs and msgs[0].get("role") == "system":
+            msgs[0]["content"] = str(msgs[0].get("content") or "") + "\n\n" + nudge
+        else:
+            msgs.insert(0, {"role": "system", "content": nudge})
+        return msgs
+
     # -- one API round -----------------------------------------------------
     def _round(self):
         res = TurnResult()
         tools = self.registry.specs()
-        body = self.b.chat(self.messages, stream=self.stream)
+        body = self.b.chat(self._request_messages(), stream=self.stream)
         if self.stream:
             reason_parts, content_parts = [], []
             tool_acc = {}

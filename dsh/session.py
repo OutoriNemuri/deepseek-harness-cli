@@ -42,12 +42,18 @@ UNDO_PATH = os.environ.get("DSH_UNDO",
                            os.path.expanduser("~/.config/dsh/undo.json"))
 
 
-def push_checkpoint(messages, text="", limit=MAX_CHECKPOINTS):
-    """保存一份 messages 深拷贝，供 /undo 回滚。返回当前检查点数量。"""
+def push_checkpoint(messages, text="", limit=MAX_CHECKPOINTS, meta=None):
+    """保存一份 messages 深拷贝，供 /undo 回滚。返回当前检查点数量。
+
+    meta：随检查点一起保存的附加状态（如 ACP 压缩块账本）。
+    """
     data = load_checkpoints()
-    data.append({"at": time.strftime("%Y-%m-%d %H:%M:%S"),
-                 "text": str(text)[:200],
-                 "messages": json.loads(json.dumps(messages, ensure_ascii=False))})
+    item = {"at": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "text": str(text)[:200],
+            "messages": json.loads(json.dumps(messages, ensure_ascii=False))}
+    if meta:
+        item["meta"] = json.loads(json.dumps(meta, ensure_ascii=False))
+    data.append(item)
     if len(data) > limit:
         data = data[-limit:]
     save_checkpoints(data)

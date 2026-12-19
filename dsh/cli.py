@@ -17,7 +17,7 @@ import sys
 import tempfile
 import time
 
-from . import __version__, chatbot as CB, memory as MEM, params as P, skills as SKL, speech as S
+from . import __version__, acp as ACP, chatbot as CB, memory as MEM, params as P, skills as SKL, speech as S
 from .agent import Agent, notice
 from .client import APIError, Client
 from .content import (build_user_content, check_request_limits, to_anthropic_content,
@@ -289,6 +289,20 @@ def _default_system(workspace):
     )
 
 
+def _acp_enabled(cfg, args):
+    """ACP 开关：--no-acp / --acp / DSH_ACP / 配置 acp（默认关）。"""
+    if getattr(args, "no_acp", False):
+        return False
+    if getattr(args, "acp", False):
+        return True
+    env = (os.environ.get("DSH_ACP") or "").strip().lower()
+    if env in ("1", "on", "true", "yes"):
+        return True
+    if env in ("0", "off", "false", "no"):
+        return False
+    return bool((cfg or {}).get("acp"))
+
+
 def _compose_system(workspace, args, base=None, memory_on=None, skills_on=None):
     """基础 system + 记忆段落 + 技能索引（按配置/--no-memory/--no-skills 开关）。"""
     cfg = load_config()
@@ -309,7 +323,7 @@ def _compose_system(workspace, args, base=None, memory_on=None, skills_on=None):
     return text
 
 
-def _save_messages(messages, path, ledger=None):
+def _save_messages(messages, path, ledger=None, acp_blocks=None):
     with open(path, "w", encoding="utf-8") as f:
         json.dump(messages, f, ensure_ascii=False, indent=2)
     # usage 侧车：<session>.usage.json（不混进 messages，--history 仍可直接加载）
@@ -320,6 +334,27 @@ def _save_messages(messages, path, ledger=None):
                 json.dump(ledger.entries, f, ensure_ascii=False, indent=2)
         except OSError:
             pass
+    # ACP 块账本侧车：<session>.acp.json
+    if acp_blocks is not None:
+        try:
+            side = os.path.splitext(path)[0] + ".acp.json"
+            if acp_blocks:
+                with open(side, "w", encoding="utf-8") as f:
+                    json.dump(acp_blocks, f, ensure_ascii=False, indent=2)
+            elif os.path.exists(side):
+                os.unlink(side)
+        except OSError:
+            pass
+
+
+def _load_acp(path):
+    side = os.path.splitext(path)[0] + ".acp.json"
+    try:
+        with open(side, encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, list) else []
+    except (OSError, json.JSONDecodeError):
+        return []
 
 
 def _load_usage(path):
@@ -1176,6 +1211,9 @@ HELP = """
   /remember <内容>      追加一条到今日记忆日志
   /skills [on|off|show <name>]
                         技能目录（SKILL.md）列表 / 查看 / 开关注入
+  /acp [on|off|status|prune <start> <end> <摘要>|decompress <bN>|search <词>|reset]
+                        ACP-lite：模型驱动的上下文压缩（compress/decompress/
+                        search_context/acp_status 工具 + 阈值 nudge）
   /!<command>           在工作区执行 shell 命令
 """
 
@@ -1270,6 +1308,7 @@ class Repl:
         self._base_system = getattr(args, "system", None) or _default_system(ws)
         self.memory_on = MEM.enabled(self.registry.cfg, args)
         self.skills_on = SKL.enabled(self.registry.cfg, args)
+        self.acp_on = _acp_enabled(self.registry.cfg, args)
         self.system = self._build_system()
         self.messages = []
         self.pending_images = []
@@ -1278,6 +1317,10 @@ class Repl:
         self.allow_shell = True
         self.yolo = False
         self.model = cfg_get(args, "model", "deepseek-flash")
+        pcts = self.registry.cfg.get("acp_pcts") if isinstance(self.registry.cfg, dict) else None
+        self.acp = ACP.AcpSession(window=self._acp_window(),
+                                  pcts=pcts if isinstance(pcts, dict) else None)
+        self._register_acp_tools()
         self.effort = cfg_get(args, "effort", None)
         self.thinking = True
         self.want_title = bool(getattr(args, "title", False))
@@ -1300,7 +1343,10 @@ class Repl:
         win = spec.get("context_window") or 0
         if not win or not self.messages:
             return ""
-        toks = SS.estimate_tokens(self.messages)
+        msgs = self.messages
+        if getattr(self, "acp_on", False) and getattr(self, "acp", None) is not None:
+            msgs = self.acp.ledger.surface(self.messages)
+        toks = SS.estimate_tokens(msgs)
         pct = toks / win * 100
         label = f"ctx {pct:.0f}%" if pct >= 0.5 else "ctx 0%"
         if pct >= 80:
@@ -1317,6 +1363,9 @@ class Repl:
             bits.append("tools=off")
         if self.yolo:
             bits.append("免审批")
+        if getattr(self, "acp_on", False):
+            n = len(self.acp.ledger)
+            bits.append(f"acp×{n}" if n else "acp")
         bits.append(os.path.basename(self.registry.workspace) or "/")
         return " · ".join(bits)
 
@@ -1334,6 +1383,8 @@ class Repl:
     def _build_system(self):
         text = _compose_system(self.registry.workspace, self.args, base=self._base_system,
                                memory_on=self.memory_on, skills_on=self.skills_on)
+        if getattr(self, "acp_on", False):
+            text = text.rstrip() + "\n\n" + ACP.ACP_SYSTEM_HINT
         rem = _reminder_cfg(self.args)
         if rem is not None:
             text = CB.inject_into_system(text, location=rem["location"])
@@ -1464,7 +1515,8 @@ class Repl:
         # /undo 检查点：每轮发送前快照一次（含 system 消息与附件占位）
         try:
             from . import session as SS
-            SS.push_checkpoint(self.messages, text)
+            meta = {"acp": self.acp.ledger.to_list()} if self.acp_on else None
+            SS.push_checkpoint(self.messages, text, meta=meta)
         except Exception:
             pass
         b = self.builder()
@@ -1484,12 +1536,15 @@ class Repl:
                 live.feed(piece)
                 live.flush_sentences()
 
+        if self.acp_on:
+            self.acp.new_turn()
         agent = Agent(self.client, b, self.registry, messages=self.messages,
                       stream=b.stream, max_rounds=getattr(self.args, "max_rounds", 25),
                       system=self.system, auto_approve=self.yolo,
                       approve=self._approve, speech=on_delta if self.live_on else None,
                       reminder=_reminder_cfg(self.args),
-                      display=self._display())
+                      display=self._display(),
+                      nudge=self._acp_nudge if self.acp_on else None)
         self.screen.begin_stream("思考中…")
         print()
         if self.signals_ready:
@@ -1634,6 +1689,10 @@ class Repl:
             return
         self.messages = restored.get("messages") or []
         self.pending_images, self.pending_files = [], []
+        meta = restored.get("meta") or {}
+        if "acp" in meta:
+            self.acp.ledger = ACP.Ledger(meta.get("acp") or [])
+            self.set_model_status()
         left = len(SS.load_checkpoints())
         said = (restored.get("text") or "").replace("\n", " ")
         print_ok(f"已回滚到「{said[:60]}」之前的 {len(self.messages)} 条消息（剩余 {left} 个检查点）")
@@ -1678,13 +1737,136 @@ class Repl:
         usage = _norm(resp.get("usage"))
         if usage:
             self.ledger.add(b.model, usage)
-        SS.push_checkpoint(self.messages, "/compact")
+        SS.push_checkpoint(self.messages, "/compact",
+                           meta={"acp": self.acp.ledger.to_list()} if self.acp else None)
+        had_blocks = len(self.acp.ledger)
+        if had_blocks:
+            self.acp.ledger.clear()      # 旧的块坐标随 messages 重写失效
         self.messages = SS.rebuild_after_compact(system, summary, tail)
         after = SS.estimate_tokens(self.messages)
+        if had_blocks:
+            print_meta(f"（清空了 {had_blocks} 个 ACP 块——消息序号已重排；/undo 可回退）")
         print_ok(f"上下文已压缩：{len(head)} 条旧消息 → 1 段摘要"
                  f"（保留 {len(tail)} 条），约 {before:,} → {after:,} tokens")
         print_meta("── 摘要 ──")
         render_md(summary)
+
+    # ------------------------------------------------------------------ ACP
+    def _acp_window(self):
+        cfg = self.registry.cfg or {}
+        w = cfg.get("acp_window")
+        try:
+            if w:
+                return int(w)
+        except (TypeError, ValueError):
+            pass
+        return ACP.window_for(self.model)
+
+    def _register_acp_tools(self):
+        h = self.registry.handlers
+        h["compress"] = self._acp_tool_compress
+        h["decompress"] = self._acp_tool_decompress
+        h["search_context"] = self._acp_tool_search
+        h["acp_status"] = self._acp_tool_status
+        if not isinstance(getattr(self.registry, "extra_specs", None), dict):
+            self.registry.extra_specs = {}
+        self._sync_acp_tools()
+
+    def _sync_acp_tools(self):
+        specs = self.registry.extra_specs if isinstance(getattr(self.registry, "extra_specs", None), dict) else {}
+        for sch in ACP.ACP_SCHEMAS:
+            name = sch["function"]["name"]
+            if self.acp_on:
+                specs[name] = sch
+            else:
+                specs.pop(name, None)
+        self.registry.extra_specs = specs
+
+    def _acp_nudge(self, messages):
+        if not self.acp_on:
+            return None
+        return self.acp.nudge(messages)
+
+    def _acp_tool_compress(self, start, end, summary):
+        if not self.acp_on:
+            return "ERROR: ACP 未开启（/acp on 打开）"
+        summary = str(summary or "").strip()
+        if not summary:
+            return "ERROR: summary 不能为空：请写下你自己写的压缩摘要"
+        try:
+            s, e = ACP.validate_range(self.messages, start, end, self.acp.ledger)
+        except ValueError as err:
+            return f"ERROR: {err}"
+        before = ACP.estimate_tokens(self.acp.ledger.surface(self.messages))
+        blk = self.acp.ledger.add(s, e, summary)
+        after = ACP.estimate_tokens(self.acp.ledger.surface(self.messages))
+        blk["tokens_saved"] = max(before - after, 0)
+        self.set_model_status()
+        return (f"已压缩 {blk['id']}：m{s}–m{e}（{e - s + 1} 条消息 → 摘要 {len(summary)} 字，"
+                f"约省 {blk['tokens_saved']:,} tokens；当前上下文≈{after:,} tokens）。"
+                f"原文保留，可 decompress({blk['id']}) 恢复、search_context 检索。")
+
+    def _acp_tool_decompress(self, id, offset=0, limit=7000):
+        blk = self.acp.ledger.find(id)
+        if not blk:
+            return f"ERROR: 没有块 {id}（acp_status 查看块账本；decompress 接受 bN 或数字）"
+        return ACP.render_block(self.messages, blk, offset=offset, limit=limit)
+
+    def _acp_tool_search(self, query, limit=10):
+        try:
+            hits = ACP.search_blocks(self.messages, self.acp.ledger, query,
+                                     limit=max(1, min(int(limit or 10), 50)))
+        except ValueError as e:
+            return f"ERROR: {e}"
+        return ACP.format_hits(hits)
+
+    def _acp_tool_status(self):
+        return self.acp.status_text(self.messages, model=self.model)
+
+    def cmd_acp(self, rest):
+        val = rest.strip()
+        low = val.lower()
+        parts = val.split(None, 3)
+        sub = parts[0].lower() if parts else ""
+        if low in ("on", "1", "true"):
+            self.acp_on = True
+            self.acp.set_window(self._acp_window())
+            self._sync_acp_tools()
+            self._refresh_system()
+            self.set_model_status()
+            print_ok(f"ACP 已开启（窗口 {self.acp.window:,} tokens）：模型可用 "
+                     "compress / decompress / search_context / acp_status")
+            print_meta("harness 只按阈值给 nudge 提示，不会自动压缩")
+        elif low in ("off", "0", "false"):
+            self.acp_on = False
+            self._sync_acp_tools()
+            self._refresh_system()
+            self.set_model_status()
+            n = len(self.acp.ledger)
+            print_ok("ACP 已关闭" + (f"（已有 {n} 个压缩块保留在账本里，/acp status 可看）" if n else ""))
+        elif low in ("reset", "clear"):
+            n = len(self.acp.ledger)
+            self.acp.ledger.clear()
+            self.set_model_status()
+            print_ok(f"已清空块账本（{n} 个块）——所有原文重新可见")
+        elif sub == "prune":
+            if len(parts) >= 4:
+                print(self._acp_tool_compress(parts[1], parts[2], parts[3]))
+            else:
+                print_meta("用法：/acp prune <start> <end> <摘要>  （序号 mN 见 /acp status）")
+        elif sub == "decompress":
+            if len(parts) >= 2:
+                print(self._acp_tool_decompress(parts[1],
+                                                parts[2] if len(parts) > 2 else 0))
+            else:
+                print_meta("用法：/acp decompress <bN>")
+        elif sub == "search":
+            q = val[len("search"):].strip()
+            print(self._acp_tool_search(q) if q else "用法：/acp search <关键词>")
+        else:
+            print(self.acp.status_text(self.messages, model=self.model))
+            if not self.acp_on:
+                print_meta("ACP 当前：关（/acp on 打开）")
 
     # ------------------------------------------------------ memory / skills
     def cmd_memory(self, rest):
@@ -1809,6 +1991,8 @@ class Repl:
         elif cmd == "new":
             self.messages = []
             self.pending_images, self.pending_files = [], []
+            self.acp.ledger.clear()
+            self.set_model_status()
             print_ok("上下文已清空")
         elif cmd == "history":
             n = int(rest) if rest.isdigit() else 10
@@ -1824,12 +2008,16 @@ class Repl:
         elif cmd == "save":
             if not rest:
                 rest = time.strftime("dsh-session-%Y%m%d-%H%M%S.json")
-            _save_messages(self.messages, rest, ledger=self.ledger)
+            _save_messages(self.messages, rest, ledger=self.ledger,
+                           acp_blocks=self.acp.ledger.to_list())
             print_ok(f"已保存 {len(self.messages)} 条消息到 {rest}")
         elif cmd == "load":
             try:
                 self.messages = _load_messages(rest)
-                print_ok(f"已载入 {len(self.messages)} 条消息")
+                self.acp.ledger = ACP.Ledger(_load_acp(rest))
+                self.set_model_status()
+                note = f"（含 {len(self.acp.ledger)} 个 ACP 压缩块）" if len(self.acp.ledger) else ""
+                print_ok(f"已载入 {len(self.messages)} 条消息{note}")
             except Exception as e:
                 print_error(str(e))
         elif cmd == "image":
@@ -1860,6 +2048,8 @@ class Repl:
             self.undo(rest)
         elif cmd == "compact":
             self.compact(rest)
+        elif cmd == "acp":
+            self.cmd_acp(rest)
         elif cmd == "search":
             if not rest:
                 print_meta("用法: /search <query>")
@@ -2032,6 +2222,10 @@ def build_parser():
                    help="不注入长期记忆目录（~/.config/dsh/memory）")
     p.add_argument("--no-skills", action="store_true", dest="no_skills",
                    help="不注入技能目录索引（~/.config/dsh/skills）")
+    p.add_argument("--acp", action="store_true", dest="acp",
+                   help="开启 ACP-lite：模型驱动的上下文压缩（默认关，也可 config acp=true / DSH_ACP=1）")
+    p.add_argument("--no-acp", action="store_true", dest="no_acp",
+                   help="关闭 ACP-lite（覆盖配置）")
 
     sub = p.add_subparsers(dest="cmd")
 
@@ -2225,6 +2419,8 @@ def build_parser():
     s.add_argument("--system")
     s.add_argument("--no-memory", action="store_true", dest="no_memory")
     s.add_argument("--no-skills", action="store_true", dest="no_skills")
+    s.add_argument("--acp", action="store_true", dest="acp")
+    s.add_argument("--no-acp", action="store_true", dest="no_acp")
     s.add_argument("--workspace", "-C")
     s.add_argument("--max-rounds", type=int, default=25, dest="max_rounds")
     s.add_argument("--strict", action="store_true")
